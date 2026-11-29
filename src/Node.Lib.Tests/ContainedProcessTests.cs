@@ -175,6 +175,7 @@ public sealed class ContainedProcessTests
             "-p", "CPUQuota=400%", // 50% of 8 processors
             "-p", "CPUWeight=200",
             "-p", "MemoryMax=2048",
+            "-p", "MemorySwapMax=0",
             "--",
             "setpriv", "--pdeathsig", "KILL",
             "nice", "-n", "10",
@@ -276,7 +277,7 @@ public sealed class ContainedProcessTests
     }
 
     [Fact]
-    public void MacOsWithNoTaskpolicySaysBackgroundIsNotAvailableAndAContainedProcessUsesSetpriority()
+    public void MacOsWithNoTaskpolicySaysBackgroundIsNotAvailableAndAContainedProcessUsesTaskpolicyOnTheRunningProcess()
     {
         var start = Plan(new ProcessLimits { Background = true }, Mac(taskpolicy: false));
         start.Wrapper.ShouldBeEmpty();
@@ -316,6 +317,26 @@ public sealed class ContainedProcessTests
         var (file, args) = plan.Wrap(new ProcessStartInfo("work") { ArgumentList = { "x" } });
         file.ShouldBe("work");
         args.ShouldBe(["x"]);
+    }
+
+    [Fact]
+    public void AUnixStartRefusesAnArgumentsStringEvenWithoutAWrapper()
+    {
+        var plan = Plan(new ProcessLimits { DiesWithParent = false }, Linux());
+        plan.Wrapper.ShouldBeEmpty();
+        Should.Throw<ArgumentException>(() => UnixContainmentOs.BuildStartInfo(new ProcessStartInfo("work") { Arguments = "x y" }, plan)).Message.ShouldContain("ArgumentList");
+        UnixContainmentOs.BuildStartInfo(new ProcessStartInfo("work") { ArgumentList = { "x" } }, plan).ArgumentList.ShouldBe(["x"]);
+    }
+
+    [Fact]
+    public void ARefusedJobReportsItsLimitsButNeverBackgroundWhichThePriorityCallsDecide()
+    {
+        var failed = ContainmentPlanner.JobFailures(
+            [ContainmentStepKind.KillOnClose, ContainmentStepKind.JobMemoryLimit, ContainmentStepKind.CpuHardCap, ContainmentStepKind.PriorityBelowNormal],
+            "nested job refused");
+
+        failed.Select(f => f.Limit).ShouldBe([ContainedLimit.DiesWithParent, ContainedLimit.MemoryMax, ContainedLimit.CpuCap], ignoreOrder: true);
+        failed.ShouldAllBe(f => f.Reason == "nested job refused");
     }
 
     [Fact]
@@ -500,7 +521,7 @@ public sealed class ContainedProcessTests
 
         wrapped.FileName.ShouldBe("systemd-run");
         wrapped.ArgumentList.ShouldBe([
-            "--user", "--scope", "--quiet", "-p", "MemoryMax=1048576", "--", "setpriv", "--pdeathsig", "KILL", "nice", "-n", "10", "ionice", "-c3", "/bin/work", "a b",
+            "--user", "--scope", "--quiet", "-p", "MemoryMax=1048576", "-p", "MemorySwapMax=0", "--", "setpriv", "--pdeathsig", "KILL", "nice", "-n", "10", "ionice", "-c3", "/bin/work", "a b",
         ]);
         wrapped.WorkingDirectory.ShouldBe("/tmp");
         wrapped.RedirectStandardOutput.ShouldBeTrue();
