@@ -54,6 +54,12 @@ internal sealed record ContainmentCapabilities
 
     /// <summary>macOS: <c>taskpolicy</c> is installed.</summary>
     public bool Taskpolicy { get; init; }
+
+    /// <summary>
+    /// Linux: the cgroup controllers delegated to the user's systemd manager (its <c>cgroup.controllers</c>), or null
+    /// when they could not be read. systemd-run accepts a property whose controller is not delegated and ignores it.
+    /// </summary>
+    public ImmutableHashSet<string>? UserControllers { get; init; }
 }
 
 internal enum ContainmentStepKind
@@ -345,17 +351,32 @@ internal sealed class LinuxContainmentPlanner : IContainmentPlanner
             wrapper.Add("--");
         }
 
-        void Group(ContainedLimit limit, bool asked)
+        void Group(ContainedLimit limit, bool asked, string controller, string? detail = null)
         {
             if (!asked)
             {
                 return;
             }
-            outcomes.Add(scope ? LimitOutcome.Applied(limit) : LimitOutcome.NotAvailable(limit, start ? NoSystemd : Running));
+            if (!scope)
+            {
+                outcomes.Add(LimitOutcome.NotAvailable(limit, start ? NoSystemd : Running));
+            }
+            else if (caps.UserControllers is { } delegated && !delegated.Contains(controller))
+            {
+                // systemd-run takes the property and the kernel does not enforce it: said, not reported as applied.
+                outcomes.Add(LimitOutcome.NotAvailable(limit, $"the {controller} controller is not delegated to this user's systemd manager, so the scope's limit would not be enforced"));
+            }
+            else
+            {
+                var unknown = caps.UserControllers is null ? "the user manager's delegated controllers could not be read, so this is what was asked, not read back" : null;
+                outcomes.Add(LimitOutcome.Applied(limit, string.Join("; ", new[] { detail, unknown }.Where(s => s is not null)) is { Length: > 0 } why ? why : null));
+            }
         }
-        Group(ContainedLimit.CpuCap, limits.CpuCapPercent is not null);
-        Group(ContainedLimit.CpuWeight, limits.CpuWeight is not null);
-        Group(ContainedLimit.MemoryMax, limits.MemoryMaxBytes is not null);
+        Group(ContainedLimit.CpuCap, limits.CpuCapPercent is not null, "cpu");
+        Group(ContainedLimit.CpuWeight, limits.CpuWeight is not null, "cpu");
+        Group(ContainedLimit.MemoryMax, limits.MemoryMaxBytes is not null, "memory", "swap is capped at 0 too, so the child cannot page out past the ceiling");
+        // The scope covers the child tree only where one of its limits is enforced.
+        var scopeHolds = scope && outcomes.Any(o => o.Status == LimitStatus.Applied);
 
         var needsThread = false;
         if (limits.DiesWithParent)
@@ -417,7 +438,7 @@ internal sealed class LinuxContainmentPlanner : IContainmentPlanner
             Steps = [.. steps],
             Wrapper = [.. wrapper],
             NeedsLongLivedLauncherThread = needsThread,
-            Report = ContainmentPlanner.Report(outcomes.OrderBy(o => o.Limit), scope, mode),
+            Report = ContainmentPlanner.Report(outcomes.OrderBy(o => o.Limit), scopeHolds, mode),
         };
     }
 }

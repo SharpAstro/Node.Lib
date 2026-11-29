@@ -5,11 +5,19 @@ using Node.Lib.Processes;
 //   sleep <seconds>   sleeps, then exits 0
 //   alloc <MB>        commits and touches every page of N MB, sleeps a moment, exits 0 (a failed allocation exits 3)
 //   parent <seconds>  starts a contained child in sleep mode, writes its pid to stdout, exits
+//   cwd               writes its working directory, exits
+//   env <NAME>        writes the variable's value, or <unset> when it is not set, exits
+//   echo <args...>    writes each argument on its own line, exits
+//   cat               copies stdin to stdout until stdin ends (a blocking read, not a poll), exits
 return args switch
 {
     ["sleep", var seconds] => Sleep(int.Parse(seconds)),
     ["alloc", var megabytes] => Allocate(int.Parse(megabytes)),
     ["parent", var seconds] => Parent(int.Parse(seconds)),
+    ["cwd"] => Write(Environment.CurrentDirectory),
+    ["env", var name] => Write(Environment.GetEnvironmentVariable(name) ?? "<unset>"),
+    ["echo", .. var rest] => Write(rest),
+    ["cat"] => Cat(),
     _ => Usage(),
 };
 
@@ -54,8 +62,25 @@ static int Parent(int seconds)
     return 0; // the child is not disposed: it ends with this process, through the job
 }
 
+static int Write(params string[] lines)
+{
+    foreach (var line in lines)
+    {
+        Console.Out.WriteLine(line);
+    }
+    Console.Out.Flush();
+    return 0;
+}
+
+static int Cat()
+{
+    // Ends when the parent closes stdin (or, with no stdin, at once).
+    Console.OpenStandardInput().CopyTo(Console.OpenStandardOutput());
+    return 0;
+}
+
 static int Usage()
 {
-    Console.Error.WriteLine("usage: sleep <seconds> | alloc <MB> | parent <seconds>");
+    Console.Error.WriteLine("usage: sleep <seconds> | alloc <MB> | parent <seconds> | cwd | env <NAME> | echo <args...> | cat");
     return 2;
 }

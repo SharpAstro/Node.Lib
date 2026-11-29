@@ -453,10 +453,12 @@ public sealed class ContainedProcessTests
             ["systemd-run --user --scope --quiet true"] = new(true, 0, ""),
             ["setpriv --help"] = new(true, 0, "Usage: setpriv [options]\n --pdeathsig <keep|clear|<signame>>"),
         };
+        public Dictionary<string, string> Texts { get; init; } = [];
         public List<string> Ran { get; } = [];
 
         public bool OnPath(string tool) => Path.Contains(tool);
         public bool FileExists(string path) => Files.Contains(path);
+        public string? ReadText(string path) => Texts.GetValueOrDefault(path);
 
         public ToolResult Run(string tool, params string[] arguments)
         {
@@ -464,6 +466,43 @@ public sealed class ContainedProcessTests
             Ran.Add(line);
             return Results.TryGetValue(line, out var result) ? result : new ToolResult(false, -1, "not found");
         }
+    }
+
+    [Fact]
+    public void TheProbeReadsTheControllersDelegatedToTheUsersManager()
+    {
+        var tools = new FakeTools
+        {
+            Texts =
+            {
+                ["/proc/self/status"] = "Name:\tdotnet\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\n",
+                ["/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/cgroup.controllers"] = "cpu memory pids\n",
+            },
+        };
+        UnixProbe.Detect(tools, ContainmentOsKind.Linux, 1).UserControllers!.ShouldBe(["cpu", "memory", "pids"], ignoreOrder: true);
+
+        UnixProbe.Detect(new FakeTools(), ContainmentOsKind.Linux, 1).UserControllers.ShouldBeNull("nothing readable: unknown, not empty");
+    }
+
+    [Fact]
+    public void ALinuxCapWhoseControllerIsNotDelegatedIsSaidNotAvailable()
+    {
+        var caps = Linux() with { UserControllers = ["memory", "pids"] };
+        var report = Plan(new ProcessLimits { CpuCapPercent = 50, CpuWeight = 200, MemoryMaxBytes = 1L << 30 }, caps).Report;
+
+        report.Of(ContainedLimit.CpuCap)!.Status.ShouldBe(LimitStatus.NotAvailable);
+        report.Of(ContainedLimit.CpuCap)!.Reason!.ShouldContain("cpu controller is not delegated");
+        report.Of(ContainedLimit.CpuWeight)!.Status.ShouldBe(LimitStatus.NotAvailable);
+        report.Of(ContainedLimit.MemoryMax)!.Status.ShouldBe(LimitStatus.Applied);
+        report.Of(ContainedLimit.MemoryMax)!.Reason!.ShouldContain("swap is capped at 0");
+        report.CoversChildTree.ShouldBeTrue("the memory ceiling still holds over the tree");
+
+        var none = Plan(new ProcessLimits { CpuCapPercent = 50, DiesWithParent = false }, Linux() with { UserControllers = ["pids"] }).Report;
+        none.CoversChildTree.ShouldBeFalse("no limit of the scope is enforced");
+
+        var unknown = Plan(new ProcessLimits { CpuCapPercent = 50 }, Linux()).Report.Of(ContainedLimit.CpuCap)!;
+        unknown.Status.ShouldBe(LimitStatus.Applied);
+        unknown.Reason!.ShouldContain("could not be read");
     }
 
     [Fact]

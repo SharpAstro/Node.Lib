@@ -53,6 +53,8 @@ public sealed class ContainedProcess : IDisposable
     /// Brings a process that is already running under <paramref name="limits"/>. Its report has
     /// <see cref="ContainmentReport.HasEscapeWindow"/> set: what the process did before this call, and any child it
     /// started, is outside the limits, a window <see cref="Start(ProcessStartInfo, ProcessLimits)"/> does not have.
+    /// The returned object takes <paramref name="process"/> over: its <see cref="Dispose"/> disposes it, so keep the id
+    /// (not the <see cref="System.Diagnostics.Process"/>) to refer to the process after that.
     /// </summary>
     public static ContainedProcess Contain(Process process, ProcessLimits limits) => Contain(process, limits, ContainmentHost.Current());
 
@@ -87,6 +89,11 @@ public sealed class ContainedProcess : IDisposable
     /// </summary>
     public LimitOutcome Release() => _released ??= _os.Release(_group);
 
+    /// <summary>
+    /// Closes the group, the redirected streams and <see cref="Process"/>. Unless <see cref="Release"/> was called,
+    /// closing the group ends the child on Windows (the job's kill-on-close) and on macOS; on Linux the child is left
+    /// to its parent's death (pdeathsig), which has no handle to close.
+    /// </summary>
     public void Dispose()
     {
         _group?.Dispose();

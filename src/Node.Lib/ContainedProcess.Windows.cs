@@ -104,6 +104,7 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
         catch
         {
             EndChild();
+            process.Dispose();
             throw;
         }
 
@@ -112,6 +113,7 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
             var resumeError = new Win32Exception(Marshal.GetLastPInvokeError()).Message;
             EndChild();
             job?.Dispose();
+            process.Dispose();
             throw new InvalidOperationException($"The contained child could not be resumed and was ended: ResumeThread failed: {resumeError}");
         }
         CloseHandle(info.Thread);
@@ -151,10 +153,25 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
     /// <summary>Applies the plan's steps to a process (suspended or running) and returns the job that holds it, if any.</summary>
     private static WindowsJob? Apply(nint process, ContainmentPlan plan, Dictionary<ContainedLimit, string> failures)
     {
+        // A throw part way through would leave the job it made with no owner: it is closed here before the throw goes on.
+        WindowsJob? job = null;
+        try
+        {
+            ApplyTo(process, plan, failures, ref job);
+            return job;
+        }
+        catch
+        {
+            job?.Dispose();
+            throw;
+        }
+    }
+
+    private static void ApplyTo(nint process, ContainmentPlan plan, Dictionary<ContainedLimit, string> failures, ref WindowsJob? job)
+    {
         static string Why(string call) => $"{call} failed: {new Win32Exception(Marshal.GetLastPInvokeError()).Message}";
         void Fail(ContainedLimit limit, string reason) => failures.TryAdd(limit, reason);
 
-        WindowsJob? job = null;
         var jobLimits = plan.Steps.Where(s => s.Kind is ContainmentStepKind.KillOnClose or ContainmentStepKind.CpuHardCap or ContainmentStepKind.CpuWeight
             or ContainmentStepKind.JobMemoryLimit or ContainmentStepKind.PriorityBelowNormal).ToList();
 
@@ -231,8 +248,6 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
                     break;
             }
         }
-
-        return job;
     }
 
     private static void RefuseUnsupported(ProcessStartInfo start)
