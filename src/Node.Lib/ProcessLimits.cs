@@ -20,7 +20,10 @@ public sealed record ProcessLimits
 
     /// <summary>
     /// A ceiling on the memory the child uses, in bytes. Never an address-space limit (<c>RLIMIT_AS</c>): the .NET
-    /// GC reserves far more address space than it commits, so only a ceiling on used memory is applied.
+    /// GC reserves far more address space than it commits, so only a ceiling on used memory is applied. On Linux the
+    /// scope's swap is capped at 0 as well (<c>MemorySwapMax=0</c>), so the child cannot use swap at all; without it
+    /// the kernel would page the child out past the ceiling rather than stop it. A Linux cap is reported applied only
+    /// where the user's systemd manager has the controller delegated; where it does not, it is said not available.
     /// </summary>
     public long? MemoryMaxBytes { get; init; }
 

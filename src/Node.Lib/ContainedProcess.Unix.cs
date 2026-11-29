@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Collections.Immutable;
 using System.Diagnostics;
 
 namespace Node.Lib.Processes;
@@ -17,6 +18,9 @@ internal interface IUnixTools
     bool OnPath(string tool);
 
     bool FileExists(string path);
+
+    /// <summary>The text of a file, or null when it does not exist or cannot be read.</summary>
+    string? ReadText(string path);
 
     /// <summary>Runs the tool to its end under a deadline and returns what it said; never waits on the clock in a loop.</summary>
     ToolResult Run(string tool, params string[] arguments);
@@ -46,7 +50,28 @@ internal static class UnixProbe
             Setpriv = tools.OnPath("setpriv") && SetprivKnowsPdeathsig(tools.Run("setpriv", "--help")),
             Nice = tools.OnPath("nice"),
             Ionice = tools.OnPath("ionice"),
+            UserControllers = UserControllers(tools),
         };
+    }
+
+    /// <summary>
+    /// The cgroup controllers delegated to this user's systemd manager, under which a user scope is made. A property
+    /// whose controller is missing there is accepted by systemd-run and not enforced, so it must not be called applied.
+    /// Null when the uid or the file cannot be read (cgroup v1, or no user manager): then nothing is known either way.
+    /// </summary>
+    internal static ImmutableHashSet<string>? UserControllers(IUnixTools tools)
+    {
+        var uid = tools.ReadText("/proc/self/status")?
+            .Split('\n')
+            .FirstOrDefault(l => l.StartsWith("Uid:", StringComparison.Ordinal))?
+            .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+            .ElementAtOrDefault(1);
+        if (uid is null)
+        {
+            return null;
+        }
+        var controllers = tools.ReadText($"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/cgroup.controllers");
+        return controllers?.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).ToImmutableHashSet(StringComparer.Ordinal);
     }
 
     /// <summary>An old setpriv has no --pdeathsig; its help is where that shows.</summary>
@@ -71,6 +96,18 @@ internal sealed class SystemUnixTools : IUnixTools
     }
 
     public bool FileExists(string path) => File.Exists(path);
+
+    public string? ReadText(string path)
+    {
+        try
+        {
+            return File.ReadAllText(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
 
     public ToolResult Run(string tool, params string[] arguments)
     {
@@ -105,12 +142,14 @@ internal sealed class SystemUnixTools : IUnixTools
 internal sealed class UnixGroup : IDisposable
 {
     private readonly Process? _watch;
+    private readonly Action<UnixGroup>? _forget;
     private bool _killOnExit;
 
-    public UnixGroup(Process? watch, bool killOnExit, bool pdeathsig)
+    public UnixGroup(Process? watch, bool killOnExit, bool pdeathsig, Action<UnixGroup>? forget = null)
     {
         _watch = watch;
         _killOnExit = killOnExit;
+        _forget = forget;
         HasPdeathsig = pdeathsig;
     }
 
@@ -143,9 +182,17 @@ internal sealed class UnixGroup : IDisposable
         }
     }
 
-    /// <summary>Unix has no group handle to close: a disposed ContainedProcess leaves the child to its parent's death, as a limit says.</summary>
+    /// <summary>
+    /// macOS: ends the child unless it was released (as closing a Windows job with kill-on-close does), drops the group
+    /// from the exit list and disposes the watch. Linux (pdeathsig only): there is no handle to close, so the child is
+    /// left to its parent's death, as the limit says.
+    /// </summary>
     public void Dispose()
     {
+        KillNow();
+        StopKilling();
+        _forget?.Invoke(this);
+        _watch?.Dispose();
     }
 }
 
@@ -302,7 +349,7 @@ internal sealed class UnixContainmentOs : IContainmentOs
         {
             return null; // already gone
         }
-        var group = new UnixGroup(watch, killOnExit: true, pdeathsig: false);
+        var group = new UnixGroup(watch, killOnExit: true, pdeathsig: false, forget: Forget);
         lock (KillLock)
         {
             KillOnExit.Add(group);
@@ -331,6 +378,14 @@ internal sealed class UnixContainmentOs : IContainmentOs
             }
         }
         return group;
+    }
+
+    private static void Forget(UnixGroup group)
+    {
+        lock (KillLock)
+        {
+            KillOnExit.Remove(group);
+        }
     }
 
     private static void KillAllOnExit()
@@ -395,9 +450,28 @@ internal sealed class UnixContainmentOs : IContainmentOs
             _queue.Add((work, done));
             if (!done.Task.Wait(TimeSpan.FromSeconds(60)))
             {
-                throw new TimeoutException("The launcher thread did not start the process within 60 seconds.");
+                // The queued start may still finish, and nobody would own that child, so it is ended when it does. A
+                // continuation on a task that has already finished runs at once, so there is no gap to lose it in.
+                done.Task.ContinueWith(static started => EndOrphan(started.Result), CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default);
+                throw new TimeoutException("The launcher thread did not start the process within 60 seconds; if it starts later, it is ended.");
             }
             return done.Task.Result;
+        }
+
+        private static void EndOrphan(Process orphan)
+        {
+            using (orphan)
+            {
+                try
+                {
+                    orphan.Kill(entireProcessTree: true);
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+                {
+                    // Already gone.
+                }
+            }
         }
     }
 }

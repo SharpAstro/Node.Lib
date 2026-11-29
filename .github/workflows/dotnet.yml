@@ -16,6 +16,8 @@ env:
   # systemd user scope, setpriv --pdeathsig, nice, ionice) and macOS (taskpolicy -b), and report which limits held.
   # Not included: no measured CPU-cap test, no macOS runner, macOS dies-with-parent only on an orderly exit of the
   # parent, and the Linux caps need a systemd user session (without one only priority applies, and it says so).
+  # A Linux cap whose cgroup controller (cpu, memory) is not delegated to the user's systemd manager is reported not
+  # available, not applied. On Linux MemoryMaxBytes also caps the child's swap at 0: it cannot use swap at all.
   # Behaviour change: none for existing APIs.
   VERSION_REV: ${{ github.run_attempt }}
   VERSION_HASH: +${{ github.sha }}

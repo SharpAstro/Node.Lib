@@ -13,7 +13,6 @@ namespace Node.Lib.Tests;
 /// child under load.
 /// </summary>
 [Trait("Category", "Integration")]
-[SupportedOSPlatform("windows")]
 public sealed class ContainedProcessIntegrationTests
 {
     private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(30);
@@ -66,14 +65,40 @@ public sealed class ContainedProcessIntegrationTests
         throw new TimeoutException($"Process {pid} never joined a scope");
     }
 
-    private static string ReadCgroup(string directory, string file)
+    private static string ReadCgroup(string directory, string file, string? whyMissing = null)
     {
         var path = Path.Combine(directory, file);
         if (!File.Exists(path))
         {
-            Assert.Skip($"{path} does not exist: the {file.Split('.')[0]} controller is not delegated to this user's scopes.");
+            Assert.Skip($"{path} does not exist: {whyMissing ?? $"the {file.Split('.')[0]} controller is not delegated to this user's scopes"}.");
         }
         return File.ReadAllText(path).Trim();
+    }
+
+    /// <summary>Starts a child that writes and exits, writes <paramref name="input"/> to its stdin first, and returns its stdout lines.</summary>
+    private static async Task<string[]> OutputOf(ProcessStartInfo start, string? input = null)
+    {
+        start.RedirectStandardOutput = true;
+        start.RedirectStandardInput = input is not null;
+        using var contained = ContainedProcess.Start(start, new ProcessLimits());
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            timeout.CancelAfter(Deadline);
+            var output = new StreamReader(contained.StandardOutput!).ReadToEndAsync(timeout.Token);
+            if (input is not null)
+            {
+                await contained.StandardInput!.WriteAsync(System.Text.Encoding.UTF8.GetBytes(input), timeout.Token);
+                contained.StandardInput.Dispose(); // the end of input is what lets "cat" finish
+            }
+            var text = await output;
+            (await ExitCodeOf(contained)).ShouldBe(0);
+            return text.Split('\n').Select(l => l.TrimEnd('\r')).SkipLast(1).ToArray();
+        }
+        finally
+        {
+            KillQuietly(contained.Process.Id);
+        }
     }
 
     private static void NeedWindows()
@@ -203,6 +228,7 @@ public sealed class ContainedProcessIntegrationTests
     }
 
     [Fact]
+    [SupportedOSPlatform("windows")]
     public void TheCpuCapAndEcoQosAreInForceOnTheJobAndTheProcess()
     {
         NeedWindows();
@@ -235,6 +261,7 @@ public sealed class ContainedProcessIntegrationTests
     }
 
     [Fact]
+    [SupportedOSPlatform("windows")]
     public void AMemoryCeilingAndAWeightAreReadBackFromTheJob()
     {
         NeedWindows();
@@ -256,6 +283,7 @@ public sealed class ContainedProcessIntegrationTests
     }
 
     [Fact]
+    [SupportedOSPlatform("windows")]
     public async Task ReleaseClearsKillOnCloseAndKeepsTheOtherLimits()
     {
         NeedWindows();
@@ -281,6 +309,7 @@ public sealed class ContainedProcessIntegrationTests
     }
 
     [Fact]
+    [SupportedOSPlatform("windows")]
     public void ARunningProcessIsContainedWithAnEscapeWindowReported()
     {
         NeedWindows();
@@ -332,6 +361,44 @@ public sealed class ContainedProcessIntegrationTests
     }
 
     [Fact]
+    public async Task WorkingDirectoryEnvironmentArgumentsAndStdinReachTheChild()
+    {
+        // Every OS: on Windows these go through CreateProcessW by hand (command line, environment block, pipes), the
+        // part most likely to drop one; on Linux through the wrapper's ProcessStartInfo.
+        var directory = Directory.CreateTempSubdirectory("nodelib-contained-").FullName;
+        const string Removed = "NODELIB_CONTAINED_TEST_REMOVED";
+        Environment.SetEnvironmentVariable(Removed, "inherited");
+        try
+        {
+            var cwd = Child("cwd");
+            cwd.WorkingDirectory = directory;
+            var reported = (await OutputOf(cwd)).ShouldHaveSingleItem();
+            // The temp folder's own name is random, so it proves the directory; the prefix may differ (macOS's /private/var for /var).
+            reported.TrimEnd(Path.DirectorySeparatorChar).ShouldEndWith(Path.GetFileName(directory), Case.Insensitive);
+
+            var added = Child("env", "NODELIB_CONTAINED_TEST_ADDED");
+            added.Environment["NODELIB_CONTAINED_TEST_ADDED"] = "a value with spaces";
+            (await OutputOf(added)).ShouldBe(["a value with spaces"]);
+
+            var inherited = Child("env", Removed);
+            (await OutputOf(inherited)).ShouldBe(["inherited"], "the parent's variable is inherited when nothing removes it");
+            var removed = Child("env", Removed);
+            removed.Environment.Remove(Removed);
+            (await OutputOf(removed)).ShouldBe(["<unset>"]);
+
+            string[] arguments = ["has space", "a \"quoted\" word", "trailing backslash\\", "back\\\\slashes \\\"and quote", ""];
+            (await OutputOf(Child(["echo", .. arguments]))).ShouldBe(arguments);
+
+            (await OutputOf(Child("cat"), "a line through stdin\nand a second\n")).ShouldBe(["a line through stdin", "and a second"]);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(Removed, null);
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
     public void FieldsTheWindowsRouteDoesNotHonourAreRefusedByName()
     {
         NeedWindows();
@@ -359,12 +426,13 @@ public sealed class ContainedProcessIntegrationTests
             var directory = await ScopeDirectory(contained.Process.Id);
 
             ReadCgroup(directory, "memory.max").ShouldBe((128L << 20).ToString());
-            ReadCgroup(directory, "memory.swap.max").ShouldBe("0", "MemoryMax alone is reclaimed into swap, not a ceiling");
             ReadCgroup(directory, "cpu.weight").ShouldBe("200");
             var cpuMax = ReadCgroup(directory, "cpu.max").Split(' ');
             // CPUQuota is a percent of one processor, the cap a percent of the machine: 25 percent of N processors.
             var expectedPercent = Math.Ceiling(25.0 * Environment.ProcessorCount);
             (long.Parse(cpuMax[0]) * 100.0 / long.Parse(cpuMax[1])).ShouldBe(expectedPercent, 1.0);
+            // Last: a kernel with swap accounting off has memory.max and no memory.swap.max, and only this check skips.
+            ReadCgroup(directory, "memory.swap.max", "swap accounting is off in this kernel").ShouldBe("0", "MemoryMax alone is reclaimed into swap, not a ceiling");
         }
         finally
         {
