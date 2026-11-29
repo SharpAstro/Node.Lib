@@ -97,7 +97,11 @@ public sealed class ContainedProcessIntegrationTests
         }
         finally
         {
-            KillQuietly(contained.Process.Id);
+            // Only a child still running is killed: by id after it was awaited, the id may belong to another process.
+            if (!contained.Process.HasExited)
+            {
+                KillQuietly(contained.Process.Id);
+            }
         }
     }
 

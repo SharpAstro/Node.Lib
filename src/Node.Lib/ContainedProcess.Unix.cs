@@ -57,7 +57,7 @@ internal static class UnixProbe
     /// <summary>
     /// The cgroup controllers delegated to this user's systemd manager, under which a user scope is made. A property
     /// whose controller is missing there is accepted by systemd-run and not enforced, so it must not be called applied.
-    /// Null when the uid or the file cannot be read (cgroup v1, or no user manager): then nothing is known either way.
+    /// Empty on a cgroup v1 host (no v2 root), where nothing is enforced. Null when the uid cannot be read, or the user manager's file cannot on a v2 host: then nothing is known either way.
     /// </summary>
     internal static ImmutableHashSet<string>? UserControllers(IUnixTools tools)
     {
@@ -71,6 +71,11 @@ internal static class UnixProbe
             return null;
         }
         var controllers = tools.ReadText($"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/cgroup.controllers");
+        if (controllers is null && tools.ReadText("/sys/fs/cgroup/cgroup.controllers") is null)
+        {
+            // No cgroup v2 root: a v1 host, where a scope's cpu and memory properties are not enforced. Nothing is delegated.
+            return [];
+        }
         return controllers?.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).ToImmutableHashSet(StringComparer.Ordinal);
     }
 
@@ -189,10 +194,23 @@ internal sealed class UnixGroup : IDisposable
     /// </summary>
     public void Dispose()
     {
-        KillNow();
-        StopKilling();
-        _forget?.Invoke(this);
-        _watch?.Dispose();
+        // Each step runs even when an earlier one throws, so a failure cannot leave the group on the exit list or the watch undisposed.
+        try
+        {
+            KillNow();
+        }
+        finally
+        {
+            StopKilling();
+            try
+            {
+                _forget?.Invoke(this);
+            }
+            finally
+            {
+                _watch?.Dispose();
+            }
+        }
     }
 }
 
