@@ -11,6 +11,12 @@ env:
   # (VersionMajorMinor) and the build job reads it back, so it cannot drift from what the packages declare.
   # 1.0: Node.Lib (NodeSocketLocation, NodeLock) and Node.Lib.Hosting (NodeSocketHosting), lifted out of
   # tianwen's TianWen.Hosting and pilot's copy of it.
+  # 1.3: ContainedProcess and ProcessLimits (Node.Lib.Processes): start a child under stated limits (CPU, memory,
+  # background priority, dies with its parent) on Windows (suspended create, job object, EcoQoS), Linux (transient
+  # systemd user scope, setpriv --pdeathsig, nice, ionice) and macOS (taskpolicy -b), and report which limits held.
+  # Not included: no measured CPU-cap test, no macOS runner, macOS dies-with-parent only on an orderly exit of the
+  # parent, and the Linux caps need a systemd user session (without one only priority applies, and it says so).
+  # Behaviour change: none for existing APIs.
   VERSION_REV: ${{ github.run_attempt }}
   VERSION_HASH: +${{ github.sha }}
   BUILD_CONF: Release
@@ -54,7 +60,8 @@ jobs:
     - name: Build
       run: dotnet build -c $BUILD_CONF --no-restore -p:Version=${VERSION_PREFIX}${VERSION_REV}${VERSION_HASH} -p:FileVersion=${VERSION_PREFIX}.${VERSION_REV} -p:ContinuousIntegrationBuild=true
     - name: Test
-      run: dotnet test src/Node.Lib.Tests -c $BUILD_CONF --no-build --logger "console;verbosity=detailed"
+      # Integration is left out: it uses real limits and real processes, and runs on demand (integration.yml).
+      run: dotnet test src/Node.Lib.Tests -c $BUILD_CONF --no-build --filter "Category!=Integration" --logger "console;verbosity=detailed"
     - name: Upload NuGet package
       if: runner.os == 'Linux'
       uses: actions/upload-artifact@v7
