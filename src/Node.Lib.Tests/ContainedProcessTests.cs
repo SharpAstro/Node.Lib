@@ -482,6 +482,36 @@ public sealed class ContainedProcessTests
         UnixProbe.Detect(tools, ContainmentOsKind.Linux, 1).UserControllers!.ShouldBe(["cpu", "memory", "pids"], ignoreOrder: true);
 
         UnixProbe.Detect(new FakeTools(), ContainmentOsKind.Linux, 1).UserControllers.ShouldBeNull("nothing readable: unknown, not empty");
+
+        var v2NoUserFile = new FakeTools { Texts = { ["/proc/self/status"] = "Uid:	1000	1000	1000	1000
+", ["/sys/fs/cgroup/cgroup.controllers"] = "cpu memory
+" } };
+        UnixProbe.Detect(v2NoUserFile, ContainmentOsKind.Linux, 1).UserControllers.ShouldBeNull("a v2 host whose user file cannot be read: unknown");
+    }
+
+    [Fact]
+    public void ACgroupV1HostDelegatesNothingSoItsCapsAreNotReportedApplied()
+    {
+        var v1 = new FakeTools { Texts = { ["/proc/self/status"] = "Uid:	1000	1000	1000	1000
+" } };
+        var caps = UnixProbe.Detect(v1, ContainmentOsKind.Linux, 1);
+
+        caps.UserControllers.ShouldNotBeNull().ShouldBeEmpty();
+        Plan(new ProcessLimits { CpuCapPercent = 50 }, caps).Report.Of(ContainedLimit.CpuCap)!.Status.ShouldBe(LimitStatus.NotAvailable);
+    }
+
+    [Fact]
+    public void DisposingAMacGroupDropsItFromTheExitListAndStopsItKillingEvenWhenForgettingThrows()
+    {
+        var forgotten = 0;
+        var group = new UnixGroup(null, killOnExit: true, pdeathsig: false, forget: _ => forgotten++);
+        group.Dispose();
+        forgotten.ShouldBe(1);
+        group.KillsOnExit.ShouldBeFalse();
+
+        var throwing = new UnixGroup(null, killOnExit: true, pdeathsig: false, forget: _ => throw new InvalidOperationException("forget"));
+        Should.Throw<InvalidOperationException>(throwing.Dispose);
+        throwing.KillsOnExit.ShouldBeFalse("stopped killing before the failing step");
     }
 
     [Fact]
