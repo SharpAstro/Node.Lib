@@ -1,0 +1,461 @@
+using System.Collections.Immutable;
+using System.Diagnostics;
+
+namespace Node.Lib.Processes;
+
+// The seam between what ContainedProcess decides (pure code here, driven by a fake OS in tests) and what an OS layer
+// does (the real layers come in the next legs: Windows job object, Linux wrappers, macOS taskpolicy).
+
+internal enum ContainmentOsKind
+{
+    Windows,
+    Linux,
+    MacOS,
+}
+
+/// <summary>Whether the child is started under its limits, or an already running process is brought under them.</summary>
+internal enum ContainmentMode
+{
+    Start,
+    Contain,
+}
+
+/// <summary>What the OS was probed to be able to do. Every flag false is a system that can do none of it.</summary>
+internal sealed record ContainmentCapabilities
+{
+    public required ContainmentOsKind Os { get; init; }
+
+    /// <summary>The machine's logical processors; a Linux CPUQuota is a percent of ONE processor.</summary>
+    public int ProcessorCount { get; init; } = 1;
+
+    /// <summary>Windows: a job object can be created and the child assigned to it (a parent's job allows nesting).</summary>
+    public bool JobObject { get; init; }
+
+    /// <summary>Why <see cref="JobObject"/> is false, said to the app (for example a parent's job that refuses a nested one).</summary>
+    public string? JobObjectReason { get; init; }
+
+    /// <summary>Windows: the job's CPU rate control exists.</summary>
+    public bool CpuRateControl { get; init; }
+
+    /// <summary>Windows: process power throttling (EcoQoS) exists.</summary>
+    public bool EcoQos { get; init; }
+
+    /// <summary>Linux: <c>systemd-run --user --scope</c> works (a user manager is running).</summary>
+    public bool SystemdRun { get; init; }
+
+    /// <summary>Linux: <c>setpriv</c> is installed.</summary>
+    public bool Setpriv { get; init; }
+
+    /// <summary>Linux: <c>nice</c> is installed.</summary>
+    public bool Nice { get; init; }
+
+    /// <summary>Linux: <c>ionice</c> is installed.</summary>
+    public bool Ionice { get; init; }
+
+    /// <summary>macOS: <c>taskpolicy</c> is installed.</summary>
+    public bool Taskpolicy { get; init; }
+}
+
+internal enum ContainmentStepKind
+{
+    // Windows job object and process calls, in order.
+    CreateJob,
+    KillOnClose,
+    CpuHardCap,        // Value: hundredths of a percent of the machine (JobObjectCpuRateControlInformation)
+    CpuWeight,         // Value: 1..9 (the job object's weight scale)
+    JobMemoryLimit,    // Value: bytes
+    PriorityBelowNormal,
+    MemoryPriorityLow,
+    EcoQos,
+
+    // A running process on Unix.
+    SetNice,           // Value: the nice increment
+    SetIoIdle,         // ionice -c3 on a running process
+    SetDarwinBackground,
+}
+
+internal sealed record ContainmentStep(ContainmentStepKind Kind, long Value);
+
+/// <summary>What an OS layer is told to do, and what it will report.</summary>
+internal sealed record ContainmentPlan
+{
+    public required ContainmentOsKind Os { get; init; }
+    public required ContainmentMode Mode { get; init; }
+
+    /// <summary>Calls the OS layer makes, in order (Windows job calls; in-place calls on a running process).</summary>
+    public ImmutableArray<ContainmentStep> Steps { get; init; } = [];
+
+    /// <summary>
+    /// The argv put before the command (Start only). Each wrapper execs in place, so the pid stays the child's:
+    /// systemd-run --scope, then setpriv, then nice, then ionice, or taskpolicy on macOS. Empty when none is needed.
+    /// </summary>
+    public ImmutableArray<string> Wrapper { get; init; } = [];
+
+    /// <summary>
+    /// Linux <c>PR_SET_PDEATHSIG</c> fires when the forking THREAD ends, not the process. The plan deals with it by
+    /// asking the OS layer to fork from one dedicated long-lived thread that lives as long as the child.
+    /// </summary>
+    public bool NeedsLongLivedLauncherThread { get; init; }
+
+    /// <summary>macOS has no pdeathsig: the parent kills the child itself on its own orderly exit.</summary>
+    public bool ParentKillsOnExit { get; init; }
+
+    public required ContainmentReport Report { get; init; }
+
+    /// <summary>The command put behind <see cref="Wrapper"/>; the original when there is no wrapper.</summary>
+    public (string FileName, ImmutableArray<string> Arguments) Wrap(ProcessStartInfo start)
+    {
+        if (Wrapper.IsEmpty)
+        {
+            return (start.FileName, [.. start.ArgumentList]);
+        }
+        if (!string.IsNullOrEmpty(start.Arguments))
+        {
+            throw new ArgumentException("A contained start takes its arguments in ArgumentList, not in the Arguments string, so a wrapper can go in front of them.", nameof(start));
+        }
+        var arguments = Wrapper.Skip(1).Append(start.FileName).Concat(start.ArgumentList).ToImmutableArray();
+        return (Wrapper[0], arguments);
+    }
+}
+
+/// <summary>What an OS layer returns once it has started or adopted a process.</summary>
+internal sealed record ContainmentLaunch
+{
+    public required Process Process { get; init; }
+
+    /// <summary>The group (a job handle) that Release and Dispose act on; null when there is none.</summary>
+    public IDisposable? Group { get; init; }
+
+    /// <summary>Limits that were planned but failed when made (a nested job refused, a call denied), with the reason.</summary>
+    public IReadOnlyDictionary<ContainedLimit, string> Failures { get; init; } = new Dictionary<ContainedLimit, string>();
+}
+
+/// <summary>What the OS can do and is asked. The real layers are the next legs'; tests use a fake.</summary>
+internal interface IContainmentOs
+{
+    ContainmentOsKind Kind { get; }
+
+    ContainmentCapabilities Probe();
+
+    /// <summary>Starts the command (already wrapped by the plan) and applies the plan's steps before it runs.</summary>
+    ContainmentLaunch Launch(ProcessStartInfo start, ContainmentPlan plan);
+
+    /// <summary>Applies the plan's steps to a process that is already running.</summary>
+    ContainmentLaunch Adopt(Process process, ContainmentPlan plan);
+
+    /// <summary>Clears dies-with-parent for a graceful stop (Windows: kill-on-close off on the job).</summary>
+    void Release(IDisposable? group);
+}
+
+internal interface IContainmentPlanner
+{
+    ContainmentPlan Plan(ProcessLimits limits, ContainmentCapabilities capabilities, ContainmentMode mode);
+}
+
+internal static class ContainmentPlanner
+{
+    public static IContainmentPlanner For(ContainmentOsKind os) => os switch
+    {
+        ContainmentOsKind.Windows => new WindowsContainmentPlanner(),
+        ContainmentOsKind.Linux => new LinuxContainmentPlanner(),
+        _ => new MacContainmentPlanner(),
+    };
+
+    internal static ContainmentReport Report(IEnumerable<LimitOutcome> outcomes, bool coversChildTree, ContainmentMode mode) => new()
+    {
+        Outcomes = [.. outcomes],
+        CoversChildTree = coversChildTree,
+        HasEscapeWindow = mode == ContainmentMode.Contain,
+    };
+}
+
+internal sealed class WindowsContainmentPlanner : IContainmentPlanner
+{
+    public ContainmentPlan Plan(ProcessLimits limits, ContainmentCapabilities caps, ContainmentMode mode)
+    {
+        var steps = new List<ContainmentStep>();
+        var outcomes = new List<LimitOutcome>();
+        var wantsJob = limits.CpuCapPercent is not null || limits.CpuWeight is not null || limits.MemoryMaxBytes is not null || limits.DiesWithParent;
+        var job = wantsJob && caps.JobObject;
+        var noJob = caps.JobObjectReason ?? "a job object could not be created or joined here";
+
+        if (job)
+        {
+            steps.Add(new ContainmentStep(ContainmentStepKind.CreateJob, 0));
+        }
+
+        if (limits.CpuCapPercent is { } cap)
+        {
+            if (!job)
+            {
+                outcomes.Add(LimitOutcome.NotAvailable(ContainedLimit.CpuCap, noJob));
+            }
+            else if (!caps.CpuRateControl)
+            {
+                outcomes.Add(LimitOutcome.NotAvailable(ContainedLimit.CpuCap, "this Windows has no job CPU rate control"));
+            }
+            else
+            {
+                steps.Add(new ContainmentStep(ContainmentStepKind.CpuHardCap, (long)Math.Ceiling(cap * 100)));
+                outcomes.Add(LimitOutcome.Applied(ContainedLimit.CpuCap));
+            }
+        }
+
+        if (limits.CpuWeight is { } weight)
+        {
+            if (!job)
+            {
+                outcomes.Add(LimitOutcome.NotAvailable(ContainedLimit.CpuWeight, noJob));
+            }
+            else if (!caps.CpuRateControl)
+            {
+                outcomes.Add(LimitOutcome.NotAvailable(ContainedLimit.CpuWeight, "this Windows has no job CPU rate control"));
+            }
+            else if (limits.CpuCapPercent is not null)
+            {
+                // A job's CPU rate control is a hard cap or a weight, never both.
+                outcomes.Add(LimitOutcome.NotApplied(ContainedLimit.CpuWeight, "a Windows job takes a hard cap or a weight, not both; the cap was used"));
+            }
+            else
+            {
+                var scaled = Math.Clamp((long)Math.Ceiling(weight * 9.0 / 10000.0), 1, 9);
+                steps.Add(new ContainmentStep(ContainmentStepKind.CpuWeight, scaled));
+                outcomes.Add(LimitOutcome.Applied(ContainedLimit.CpuWeight, $"weight {weight} on the job's scale of 1 to 9 is {scaled}"));
+            }
+        }
+
+        if (limits.MemoryMaxBytes is { } memory)
+        {
+            if (job)
+            {
+                steps.Add(new ContainmentStep(ContainmentStepKind.JobMemoryLimit, memory));
+                outcomes.Add(LimitOutcome.Applied(ContainedLimit.MemoryMax));
+            }
+            else
+            {
+                outcomes.Add(LimitOutcome.NotAvailable(ContainedLimit.MemoryMax, noJob));
+            }
+        }
+
+        if (limits.Background)
+        {
+            steps.Add(new ContainmentStep(ContainmentStepKind.PriorityBelowNormal, 0));
+            steps.Add(new ContainmentStep(ContainmentStepKind.MemoryPriorityLow, 0));
+            outcomes.Add(LimitOutcome.Applied(ContainedLimit.Background, "below normal priority class and low memory priority; I/O priority is not lowered"));
+        }
+
+        if (limits.EfficiencyCores)
+        {
+            if (caps.EcoQos)
+            {
+                steps.Add(new ContainmentStep(ContainmentStepKind.EcoQos, 0));
+                outcomes.Add(LimitOutcome.Applied(ContainedLimit.EfficiencyCores, "through EcoQoS, which schedules onto efficiency cores where the machine has them"));
+            }
+            else
+            {
+                outcomes.Add(LimitOutcome.NotAvailable(ContainedLimit.EfficiencyCores, "this Windows has no EcoQoS"));
+            }
+        }
+
+        if (limits.DiesWithParent)
+        {
+            if (job)
+            {
+                steps.Add(new ContainmentStep(ContainmentStepKind.KillOnClose, 0));
+                outcomes.Add(LimitOutcome.Applied(ContainedLimit.DiesWithParent, "the job kills the tree when its handle closes, also when the parent crashes"));
+            }
+            else
+            {
+                outcomes.Add(LimitOutcome.NotAvailable(ContainedLimit.DiesWithParent, noJob));
+            }
+        }
+
+        return new ContainmentPlan
+        {
+            Os = ContainmentOsKind.Windows,
+            Mode = mode,
+            Steps = [.. steps],
+            Report = ContainmentPlanner.Report(Order(outcomes), job, mode),
+        };
+    }
+
+    private static IEnumerable<LimitOutcome> Order(List<LimitOutcome> outcomes) => outcomes.OrderBy(o => o.Limit);
+}
+
+internal sealed class LinuxContainmentPlanner : IContainmentPlanner
+{
+    public ContainmentPlan Plan(ProcessLimits limits, ContainmentCapabilities caps, ContainmentMode mode)
+    {
+        var outcomes = new List<LimitOutcome>();
+        var steps = new List<ContainmentStep>();
+        var wrapper = new List<string>();
+        var start = mode == ContainmentMode.Start;
+        const string NoSystemd = "systemd-run --user is not available (a container, or WSL without systemd)";
+        const string Running = "a running process cannot be moved into a cgroup scope";
+
+        // Scope first: cgroup v2 through a transient systemd user scope. Never RLIMIT_AS (the .NET GC reserves far
+        // more address space than it commits); MemoryMax limits what is used.
+        var wantsScope = limits.CpuCapPercent is not null || limits.CpuWeight is not null || limits.MemoryMaxBytes is not null;
+        var scope = wantsScope && start && caps.SystemdRun;
+        if (scope)
+        {
+            wrapper.AddRange(["systemd-run", "--user", "--scope", "--quiet"]);
+            if (limits.CpuCapPercent is { } cap)
+            {
+                // CPUQuota is a percent of one processor; the cap is a percent of the machine.
+                var quota = Math.Max(1, (long)Math.Ceiling(cap * Math.Max(1, caps.ProcessorCount)));
+                wrapper.Add("-p");
+                wrapper.Add($"CPUQuota={quota}%");
+            }
+            if (limits.CpuWeight is { } weight)
+            {
+                wrapper.Add("-p");
+                wrapper.Add($"CPUWeight={weight}");
+            }
+            if (limits.MemoryMaxBytes is { } memory)
+            {
+                wrapper.Add("-p");
+                wrapper.Add($"MemoryMax={memory}");
+            }
+            wrapper.Add("--");
+        }
+
+        void Group(ContainedLimit limit, bool asked)
+        {
+            if (!asked)
+            {
+                return;
+            }
+            outcomes.Add(scope ? LimitOutcome.Applied(limit) : LimitOutcome.NotAvailable(limit, start ? NoSystemd : Running));
+        }
+        Group(ContainedLimit.CpuCap, limits.CpuCapPercent is not null);
+        Group(ContainedLimit.CpuWeight, limits.CpuWeight is not null);
+        Group(ContainedLimit.MemoryMax, limits.MemoryMaxBytes is not null);
+
+        var needsThread = false;
+        if (limits.DiesWithParent)
+        {
+            if (!start)
+            {
+                outcomes.Add(LimitOutcome.NotAvailable(ContainedLimit.DiesWithParent, "PR_SET_PDEATHSIG cannot be set on a running process"));
+            }
+            else if (!caps.Setpriv)
+            {
+                outcomes.Add(LimitOutcome.NotAvailable(ContainedLimit.DiesWithParent, "setpriv (util-linux) is not installed"));
+            }
+            else
+            {
+                wrapper.AddRange(["setpriv", "--pdeathsig", "KILL"]);
+                needsThread = true;
+                outcomes.Add(LimitOutcome.Applied(ContainedLimit.DiesWithParent, "ends with the thread that started it, which stays alive as long as the child; only the child itself, not its own children"));
+            }
+        }
+
+        if (limits.Background)
+        {
+            if (!caps.Nice)
+            {
+                outcomes.Add(LimitOutcome.NotAvailable(ContainedLimit.Background, "nice is not installed"));
+            }
+            else
+            {
+                if (start)
+                {
+                    wrapper.AddRange(["nice", "-n", "10"]);
+                    if (caps.Ionice)
+                    {
+                        wrapper.AddRange(["ionice", "-c3"]);
+                    }
+                }
+                else
+                {
+                    steps.Add(new ContainmentStep(ContainmentStepKind.SetNice, 10));
+                    if (caps.Ionice)
+                    {
+                        steps.Add(new ContainmentStep(ContainmentStepKind.SetIoIdle, 0));
+                    }
+                }
+                outcomes.Add(LimitOutcome.Applied(ContainedLimit.Background, caps.Ionice ? "nice 10 and idle I/O class" : "nice 10 only; ionice is not installed, so I/O priority is unchanged"));
+            }
+        }
+
+        if (limits.EfficiencyCores)
+        {
+            outcomes.Add(LimitOutcome.NotAvailable(ContainedLimit.EfficiencyCores, "Linux has no portable way to ask for efficiency cores"));
+        }
+
+        return new ContainmentPlan
+        {
+            Os = ContainmentOsKind.Linux,
+            Mode = mode,
+            Steps = [.. steps],
+            Wrapper = [.. wrapper],
+            NeedsLongLivedLauncherThread = needsThread,
+            Report = ContainmentPlanner.Report(outcomes.OrderBy(o => o.Limit), scope, mode),
+        };
+    }
+}
+
+internal sealed class MacContainmentPlanner : IContainmentPlanner
+{
+    public ContainmentPlan Plan(ProcessLimits limits, ContainmentCapabilities caps, ContainmentMode mode)
+    {
+        var outcomes = new List<LimitOutcome>();
+        var steps = new List<ContainmentStep>();
+        var wrapper = new List<string>();
+        const string NoCaps = "macOS has no CPU or memory limit for a process";
+
+        if (limits.CpuCapPercent is not null)
+        {
+            outcomes.Add(LimitOutcome.NotAvailable(ContainedLimit.CpuCap, NoCaps));
+        }
+        if (limits.CpuWeight is not null)
+        {
+            outcomes.Add(LimitOutcome.NotAvailable(ContainedLimit.CpuWeight, NoCaps));
+        }
+        if (limits.MemoryMaxBytes is not null)
+        {
+            outcomes.Add(LimitOutcome.NotAvailable(ContainedLimit.MemoryMax, NoCaps));
+        }
+
+        if (limits.Background)
+        {
+            if (mode == ContainmentMode.Start && caps.Taskpolicy)
+            {
+                wrapper.AddRange(["taskpolicy", "-b"]);
+                outcomes.Add(LimitOutcome.Applied(ContainedLimit.Background, "taskpolicy -b: lower CPU, I/O and memory priority"));
+            }
+            else if (mode == ContainmentMode.Contain)
+            {
+                steps.Add(new ContainmentStep(ContainmentStepKind.SetDarwinBackground, 0));
+                outcomes.Add(LimitOutcome.Applied(ContainedLimit.Background, "setpriority on the running process"));
+            }
+            else
+            {
+                outcomes.Add(LimitOutcome.NotAvailable(ContainedLimit.Background, "taskpolicy is not installed"));
+            }
+        }
+
+        if (limits.EfficiencyCores)
+        {
+            outcomes.Add(LimitOutcome.NotAvailable(ContainedLimit.EfficiencyCores, "macOS cannot be told to use efficiency cores; background priority lets its scheduler prefer them"));
+        }
+
+        var parentKills = false;
+        if (limits.DiesWithParent)
+        {
+            parentKills = true;
+            outcomes.Add(LimitOutcome.Applied(ContainedLimit.DiesWithParent, "the parent kills the child when it exits in order; a parent that crashes or is killed leaves it running"));
+        }
+
+        return new ContainmentPlan
+        {
+            Os = ContainmentOsKind.MacOS,
+            Mode = mode,
+            Steps = [.. steps],
+            Wrapper = [.. wrapper],
+            ParentKillsOnExit = parentKills,
+            Report = ContainmentPlanner.Report(outcomes.OrderBy(o => o.Limit), false, mode),
+        };
+    }
+}
