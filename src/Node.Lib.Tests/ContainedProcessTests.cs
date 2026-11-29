@@ -412,13 +412,160 @@ public sealed class ContainedProcessTests
     }
 
     [Fact]
-    public void WithoutAUnixLayerYetStartSaysSo()
+    public void ReleaseSaysWhatHeldAndSaysTheSameTwice()
     {
-        if (OperatingSystem.IsWindows())
+        var os = new FakeOs(Windows());
+        using var contained = ContainedProcess.Start(new ProcessStartInfo("work"), new ProcessLimits(), os);
+
+        contained.Release().Status.ShouldBe(LimitStatus.Applied);
+        contained.Release().ShouldBeSameAs(contained.Release());
+    }
+
+    // Unix probe and launch, through a fake set of tools
+
+    private sealed class FakeTools : IUnixTools
+    {
+        public HashSet<string> Path { get; init; } = ["systemd-run", "setpriv", "nice", "ionice"];
+        public HashSet<string> Files { get; init; } = [];
+        public Dictionary<string, ToolResult> Results { get; init; } = new()
         {
-            return; // Windows has its layer; the integration tests start real children there.
+            ["systemd-run --user --scope --quiet true"] = new(true, 0, ""),
+            ["setpriv --help"] = new(true, 0, "Usage: setpriv [options]\n --pdeathsig <keep|clear|<signame>>"),
+        };
+        public List<string> Ran { get; } = [];
+
+        public bool OnPath(string tool) => Path.Contains(tool);
+        public bool FileExists(string path) => Files.Contains(path);
+
+        public ToolResult Run(string tool, params string[] arguments)
+        {
+            var line = string.Join(' ', [tool, .. arguments]);
+            Ran.Add(line);
+            return Results.TryGetValue(line, out var result) ? result : new ToolResult(false, -1, "not found");
         }
-        Should.Throw<PlatformNotSupportedException>(() => ContainedProcess.Start(new ProcessStartInfo("work"), new ProcessLimits()));
+    }
+
+    [Fact]
+    public void LinuxProbeFindsEveryToolWhenAllAreThere()
+    {
+        var caps = UnixProbe.Detect(new FakeTools(), ContainmentOsKind.Linux, 4);
+
+        caps.SystemdRun.ShouldBeTrue();
+        caps.Setpriv.ShouldBeTrue();
+        caps.Nice.ShouldBeTrue();
+        caps.Ionice.ShouldBeTrue();
+        caps.ProcessorCount.ShouldBe(4);
+    }
+
+    [Fact]
+    public void ASystemdRunThatFailsOrIsMissingMeansNoScope()
+    {
+        var failing = new FakeTools { Results = { ["systemd-run --user --scope --quiet true"] = new ToolResult(true, 1, "Failed to connect to bus") } };
+        UnixProbe.Detect(failing, ContainmentOsKind.Linux, 1).SystemdRun.ShouldBeFalse();
+
+        var missing = new FakeTools { Path = ["setpriv"] };
+        UnixProbe.Detect(missing, ContainmentOsKind.Linux, 1).SystemdRun.ShouldBeFalse();
+        missing.Ran.ShouldNotContain(r => r.StartsWith("systemd-run"), "a tool that is not on PATH is not run");
+    }
+
+    [Fact]
+    public void ASetprivWithoutPdeathsigInItsHelpIsNotUsed()
+    {
+        var old = new FakeTools { Results = { ["setpriv --help"] = new ToolResult(true, 0, "Usage: setpriv --reuid") } };
+        UnixProbe.Detect(old, ContainmentOsKind.Linux, 1).Setpriv.ShouldBeFalse();
+
+        UnixProbe.SetprivKnowsPdeathsig(new ToolResult(false, -1, "--pdeathsig")).ShouldBeFalse();
+    }
+
+    [Fact]
+    public void MacProbeLooksForTaskpolicyAndRunsNothing()
+    {
+        var tools = new FakeTools { Files = ["/usr/sbin/taskpolicy"] };
+        UnixProbe.Detect(tools, ContainmentOsKind.MacOS, 8).Taskpolicy.ShouldBeTrue();
+        tools.Ran.ShouldBeEmpty();
+
+        UnixProbe.Detect(new FakeTools(), ContainmentOsKind.MacOS, 8).Taskpolicy.ShouldBeFalse();
+    }
+
+    [Fact]
+    public void ALinuxStartIsWrappedInThePlannedArgvAndKeepsItsEnvironmentAndDirectory()
+    {
+        var start = new ProcessStartInfo("/bin/work") { WorkingDirectory = "/tmp", RedirectStandardOutput = true };
+        start.ArgumentList.Add("a b");
+        start.Environment.Clear();
+        start.Environment["ONLY"] = "this";
+        var plan = Plan(new ProcessLimits { MemoryMaxBytes = 1L << 20, Background = true }, Linux());
+
+        var wrapped = UnixContainmentOs.BuildStartInfo(start, plan);
+
+        wrapped.FileName.ShouldBe("systemd-run");
+        wrapped.ArgumentList.ShouldBe([
+            "--user", "--scope", "--quiet", "-p", "MemoryMax=1048576", "--", "setpriv", "--pdeathsig", "KILL", "nice", "-n", "10", "ionice", "-c3", "/bin/work", "a b",
+        ]);
+        wrapped.WorkingDirectory.ShouldBe("/tmp");
+        wrapped.RedirectStandardOutput.ShouldBeTrue();
+        wrapped.UseShellExecute.ShouldBeFalse();
+        wrapped.Environment.Keys.ShouldBe(["ONLY"]);
+        plan.NeedsLongLivedLauncherThread.ShouldBeTrue();
+    }
+
+    [Fact]
+    public void AMacStartIsWrappedInTaskpolicyAndAParentKill()
+    {
+        var plan = Plan(new ProcessLimits { Background = true }, Mac());
+        var wrapped = UnixContainmentOs.BuildStartInfo(new ProcessStartInfo("work"), plan);
+
+        wrapped.FileName.ShouldBe("taskpolicy");
+        wrapped.ArgumentList.ShouldBe(["-b", "work"]);
+        plan.ParentKillsOnExit.ShouldBeTrue();
+        plan.NeedsLongLivedLauncherThread.ShouldBeFalse();
+        plan.Report.Of(ContainedLimit.DiesWithParent)!.Reason!.ShouldContain("crashes");
+    }
+
+    [Fact]
+    public void ANoToolLinuxStartIsAPlainCommandAndSaysWhyEachLimitIsMissing()
+    {
+        var caps = Linux(systemd: false, setpriv: false, nice: false, ionice: false);
+        var plan = Plan(Everything, caps);
+        var wrapped = UnixContainmentOs.BuildStartInfo(new ProcessStartInfo("work"), plan);
+
+        wrapped.FileName.ShouldBe("work");
+        foreach (var outcome in plan.Report.Outcomes)
+        {
+            outcome.Status.ShouldBe(LimitStatus.NotAvailable);
+            outcome.Reason.ShouldNotBeNullOrWhiteSpace();
+        }
+    }
+
+    [Fact]
+    public void AUnixStartRefusesWhatItDoesNotHonour()
+    {
+        var plan = Plan(new ProcessLimits(), Linux());
+        Should.Throw<ArgumentException>(() => UnixContainmentOs.BuildStartInfo(new ProcessStartInfo("x") { UseShellExecute = true }, plan));
+        Should.Throw<ArgumentException>(() => UnixContainmentOs.BuildStartInfo(new ProcessStartInfo("x") { UserName = "u" }, plan));
+    }
+
+    [Fact]
+    public void LinuxReleaseSaysItDidNotHoldAndMacReleaseStopsTheParentKill()
+    {
+        var os = new UnixContainmentOs(new FakeTools(), ContainmentOsKind.Linux);
+        os.Release(new UnixGroup(null, killOnExit: false, pdeathsig: true)).Status.ShouldBe(LimitStatus.NotApplied);
+
+        var mac = new UnixGroup(null, killOnExit: true, pdeathsig: false);
+        os.Release(mac).Status.ShouldBe(LimitStatus.Applied);
+        mac.KillsOnExit.ShouldBeFalse();
+    }
+
+    [Fact]
+    public void TheUnixLayerProbesItsToolsOnceNoMatterHowOftenItIsAsked()
+    {
+        var tools = new FakeTools();
+        var os = new UnixContainmentOs(tools, ContainmentOsKind.Linux);
+
+        os.Probe();
+        os.Probe();
+
+        tools.Ran.Count.ShouldBe(2); // systemd-run and setpriv, once each
     }
 
     private sealed class FakeGroup : IDisposable
@@ -451,6 +598,10 @@ public sealed class ContainedProcessTests
             return new ContainmentLaunch { Process = process, Group = Group, Failures = Failures };
         }
 
-        public void Release(IDisposable? group) => Released++;
+        public LimitOutcome Release(IDisposable? group)
+        {
+            Released++;
+            return LimitOutcome.Applied(ContainedLimit.DiesWithParent);
+        }
     }
 }

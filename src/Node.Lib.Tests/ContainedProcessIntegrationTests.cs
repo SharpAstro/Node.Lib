@@ -8,8 +8,9 @@ namespace Node.Lib.Tests;
 
 /// <summary>
 /// ContainedProcess on a real system, with real short-lived children (Node.Lib.TestChild, which sleeps, never spins,
-/// and ends by itself). Windows only for now; Linux and macOS cases come with their layers. Limits are proved by
-/// reading them back from the job and the process, never by measuring a busy child under load.
+/// and ends by itself). Windows, Linux and macOS cases; each skips, naming the missing tool or OS, where it cannot run.
+/// Limits are proved by reading them back (the job, the process, the scope's cgroup files), never by measuring a busy
+/// child under load.
 /// </summary>
 [Trait("Category", "Integration")]
 [SupportedOSPlatform("windows")]
@@ -18,6 +19,62 @@ public sealed class ContainedProcessIntegrationTests
     private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(30);
 
     private static string TestChild => Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "Node.Lib.TestChild.exe" : "Node.Lib.TestChild");
+
+    private static ContainmentCapabilities UnixCapabilities() =>
+        UnixProbe.Detect(new SystemUnixTools(), OperatingSystem.IsMacOS() ? ContainmentOsKind.MacOS : ContainmentOsKind.Linux, Environment.ProcessorCount);
+
+    private static void NeedLinux()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Skip("This case needs Linux (systemd scopes and setpriv).");
+        }
+    }
+
+    private static void NeedLinuxTool(Func<ContainmentCapabilities, bool> has, string tool)
+    {
+        NeedLinux();
+        if (!has(UnixCapabilities()))
+        {
+            Assert.Skip($"{tool} is not available here.");
+        }
+    }
+
+    /// <summary>The child must die with its parent: a Windows job, Linux setpriv, or macOS's own kill on orderly exit.</summary>
+    private static void NeedDiesWithParent()
+    {
+        if (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+        NeedLinuxTool(c => c.Setpriv, "setpriv with --pdeathsig (util-linux)");
+    }
+
+    /// <summary>The cgroup v2 directory of a process, once it is in its own scope (systemd-run moves itself in before it execs).</summary>
+    private static async Task<string> ScopeDirectory(int pid)
+    {
+        var deadline = Stopwatch.StartNew();
+        while (deadline.Elapsed < Deadline)
+        {
+            var line = File.ReadLines($"/proc/{pid}/cgroup").FirstOrDefault(l => l.StartsWith("0::", StringComparison.Ordinal));
+            if (line is not null && line.EndsWith(".scope", StringComparison.Ordinal))
+            {
+                return "/sys/fs/cgroup" + line[3..];
+            }
+            await Task.Delay(50, TestContext.Current.CancellationToken);
+        }
+        throw new TimeoutException($"Process {pid} never joined a scope");
+    }
+
+    private static string ReadCgroup(string directory, string file)
+    {
+        var path = Path.Combine(directory, file);
+        if (!File.Exists(path))
+        {
+            Assert.Skip($"{path} does not exist: the {file.Split('.')[0]} controller is not delegated to this user's scopes.");
+        }
+        return File.ReadAllText(path).Trim();
+    }
 
     private static void NeedWindows()
     {
@@ -95,7 +152,7 @@ public sealed class ContainedProcessIntegrationTests
     [Fact]
     public async Task TheChildDiesWithItsParent()
     {
-        NeedWindows();
+        NeedDiesWithParent();
         var parentStart = new ProcessStartInfo(TestChild) { RedirectStandardOutput = true, CreateNoWindow = true };
         parentStart.ArgumentList.Add("parent");
         parentStart.ArgumentList.Add("60");
@@ -289,5 +346,128 @@ public sealed class ContainedProcessIntegrationTests
         var verb = Child("sleep", "1");
         verb.Verb = "runas";
         Should.Throw<ArgumentException>(() => ContainedProcess.Start(verb, new ProcessLimits())).Message.ShouldContain("Verb");
+    }
+
+    [Fact]
+    public async Task OnLinuxTheMemoryCeilingAndCpuLimitsAreReadBackFromTheScopesCgroup()
+    {
+        NeedLinuxTool(c => c.SystemdRun, "systemd-run --user --scope (a user manager with a reachable bus)");
+        using var contained = ContainedProcess.Start(Child("sleep", "20"), new ProcessLimits { MemoryMaxBytes = 128L << 20, CpuCapPercent = 25, CpuWeight = 200, DiesWithParent = false });
+        try
+        {
+            NeedApplied(contained, ContainedLimit.MemoryMax);
+            var directory = await ScopeDirectory(contained.Process.Id);
+
+            ReadCgroup(directory, "memory.max").ShouldBe((128L << 20).ToString());
+            ReadCgroup(directory, "cpu.weight").ShouldBe("200");
+            var cpuMax = ReadCgroup(directory, "cpu.max").Split(' ');
+            // CPUQuota is a percent of one processor, the cap a percent of the machine: 25 percent of N processors.
+            var expectedPercent = Math.Ceiling(25.0 * Environment.ProcessorCount);
+            (long.Parse(cpuMax[0]) * 100.0 / long.Parse(cpuMax[1])).ShouldBe(expectedPercent, 1.0);
+        }
+        finally
+        {
+            KillQuietly(contained.Process.Id);
+        }
+    }
+
+    [Fact]
+    public async Task OnLinuxTheMemoryCeilingThroughAScopeStopsAnAllocationPastIt()
+    {
+        NeedLinuxTool(c => c.SystemdRun, "systemd-run --user --scope (a user manager with a reachable bus)");
+        var limits = new ProcessLimits { MemoryMaxBytes = 64L << 20, DiesWithParent = false };
+        using var probe = ContainedProcess.Start(Child("sleep", "20"), limits);
+        try
+        {
+            ReadCgroup(await ScopeDirectory(probe.Process.Id), "memory.max").ShouldBe((64L << 20).ToString());
+        }
+        finally
+        {
+            KillQuietly(probe.Process.Id);
+        }
+
+        using var small = ContainedProcess.Start(Child("alloc", "16"), limits);
+        using var large = ContainedProcess.Start(Child("alloc", "256"), limits);
+        try
+        {
+            (await ExitCodeOf(small)).ShouldBe(0, "16 MB fits under a 64 MB ceiling");
+            (await ExitCodeOf(large)).ShouldNotBe(0, "256 MB does not fit under a 64 MB ceiling (the cgroup OOM kill)");
+        }
+        finally
+        {
+            KillQuietly(small.Process.Id);
+            KillQuietly(large.Process.Id);
+        }
+    }
+
+    [Fact]
+    public void OnLinuxBackgroundIsNiceTenAndIdleIoAndReleaseSaysPdeathsigStays()
+    {
+        NeedLinuxTool(c => c.Setpriv && c.Nice, "setpriv and nice");
+        using var contained = ContainedProcess.Start(Child("sleep", "20"), new ProcessLimits { Background = true, EfficiencyCores = true });
+        try
+        {
+            contained.Process.PriorityClass.ShouldBe(ProcessPriorityClass.BelowNormal, "nice 10");
+            contained.Report.Of(ContainedLimit.Background)!.Status.ShouldBe(LimitStatus.Applied);
+            contained.Report.Of(ContainedLimit.EfficiencyCores)!.Status.ShouldBe(LimitStatus.NotAvailable);
+            contained.Report.Of(ContainedLimit.EfficiencyCores)!.Reason.ShouldNotBeNullOrWhiteSpace();
+
+            if (UnixCapabilities().Ionice)
+            {
+                new SystemUnixTools().Run("ionice", "-p", contained.Process.Id.ToString()).Output.ShouldContain("idle");
+            }
+
+            contained.Release().Status.ShouldBe(LimitStatus.NotApplied);
+        }
+        finally
+        {
+            KillQuietly(contained.Process.Id);
+        }
+    }
+
+    [Fact]
+    public void OnLinuxWithoutSystemdTheCapsAreSaidNotAvailable()
+    {
+        NeedLinux();
+        if (UnixCapabilities().SystemdRun)
+        {
+            Assert.Skip("systemd-run --user works here, so the no-systemd fallback cannot be seen on this machine (it is tested through the fake).");
+        }
+        using var contained = ContainedProcess.Start(Child("sleep", "20"), new ProcessLimits { MemoryMaxBytes = 128L << 20, DiesWithParent = false });
+        try
+        {
+            contained.Report.Of(ContainedLimit.MemoryMax)!.Status.ShouldBe(LimitStatus.NotAvailable);
+            contained.Report.Of(ContainedLimit.MemoryMax)!.Reason!.ShouldContain("systemd-run");
+        }
+        finally
+        {
+            KillQuietly(contained.Process.Id);
+        }
+    }
+
+    [Fact]
+    public void OnMacBackgroundGoesThroughTaskpolicyAndTheCapsAreNotAvailable()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            Assert.Skip("This case needs macOS (taskpolicy).");
+        }
+        if (!UnixCapabilities().Taskpolicy)
+        {
+            Assert.Skip("/usr/sbin/taskpolicy is not available here.");
+        }
+        using var contained = ContainedProcess.Start(Child("sleep", "20"), new ProcessLimits { Background = true, MemoryMaxBytes = 128L << 20 });
+        try
+        {
+            contained.Report.Of(ContainedLimit.Background)!.Status.ShouldBe(LimitStatus.Applied);
+            contained.Report.Of(ContainedLimit.MemoryMax)!.Status.ShouldBe(LimitStatus.NotAvailable);
+            contained.Report.Of(ContainedLimit.DiesWithParent)!.Reason!.ShouldContain("crashes");
+            contained.Process.HasExited.ShouldBeFalse();
+            contained.Release().Status.ShouldBe(LimitStatus.Applied);
+        }
+        finally
+        {
+            KillQuietly(contained.Process.Id);
+        }
     }
 }

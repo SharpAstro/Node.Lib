@@ -148,8 +148,8 @@ internal interface IContainmentOs
     /// <summary>Applies the plan's steps to a process that is already running.</summary>
     ContainmentLaunch Adopt(Process process, ContainmentPlan plan);
 
-    /// <summary>Clears dies-with-parent for a graceful stop (Windows: kill-on-close off on the job).</summary>
-    void Release(IDisposable? group);
+    /// <summary>Clears dies-with-parent for a graceful stop (Windows: kill-on-close off on the job); says whether it held.</summary>
+    LimitOutcome Release(IDisposable? group);
 }
 
 internal interface IContainmentPlanner
