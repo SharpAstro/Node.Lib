@@ -76,6 +76,8 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
 
         // Opened by id while the child is still suspended, and while this handle is held, so the id cannot be reused.
         var process = Process.GetProcessById(info.ProcessId);
+        // Taking the handle now lets Process read the exit code later; without it ExitCode refuses on a process found by id.
+        _ = process.SafeHandle;
         var failures = new Dictionary<ContainedLimit, string>();
         WindowsJob? job = null;
         try
@@ -485,9 +487,12 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
     }
 
     /// <summary>The process's EcoQoS state (its execution-speed throttling), read back.</summary>
-    internal static bool IsEcoQosOn(nint process) =>
-        GetProcessInformation(process, ProcessPowerThrottling, out PowerThrottlingState state, 12)
-        && (state.ControlMask & ExecutionSpeed) != 0 && (state.StateMask & ExecutionSpeed) != 0;
+    internal static bool IsEcoQosOn(nint process) => ReadPowerThrottling(process) is { Control: var control, State: var state }
+        && (control & ExecutionSpeed) != 0 && (state & ExecutionSpeed) != 0;
+
+    /// <summary>The raw throttling masks, read back; null when the call fails.</summary>
+    internal static (uint Control, uint State)? ReadPowerThrottling(nint process) =>
+        GetProcessInformation(process, ProcessPowerThrottling, out PowerThrottlingState state, 12) ? (state.ControlMask, state.StateMask) : null;
 
     /// <summary>The process's memory priority, read back; null when the call fails.</summary>
     internal static uint? ReadMemoryPriority(nint process) =>
