@@ -100,7 +100,7 @@ public sealed class ContainedProcessIntegrationTests
             // Only a child still running is killed: by id after it was awaited, the id may belong to another process.
             if (!contained.Process.HasExited)
             {
-                KillQuietly(contained.Process.Id);
+                KillQuietly(contained.Process);
             }
         }
     }
@@ -166,6 +166,22 @@ public sealed class ContainedProcessIntegrationTests
         return contained.Process.ExitCode;
     }
 
+    /// <summary>Kills the child through its own handle, and only while it is still running: by id after it ended, the id may belong to another process.</summary>
+    private static void KillQuietly(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            // Already gone, or disposed by ContainedProcess.
+        }
+    }
+
     private static void KillQuietly(int id)
     {
         try
@@ -226,8 +242,8 @@ public sealed class ContainedProcessIntegrationTests
         }
         finally
         {
-            KillQuietly(small.Process.Id);
-            KillQuietly(large.Process.Id);
+            KillQuietly(small.Process);
+            KillQuietly(large.Process);
         }
     }
 
@@ -260,7 +276,7 @@ public sealed class ContainedProcessIntegrationTests
         }
         finally
         {
-            KillQuietly(contained.Process.Id);
+            KillQuietly(contained.Process);
         }
     }
 
@@ -282,7 +298,7 @@ public sealed class ContainedProcessIntegrationTests
         }
         finally
         {
-            KillQuietly(contained.Process.Id);
+            KillQuietly(contained.Process);
         }
     }
 
@@ -356,7 +372,7 @@ public sealed class ContainedProcessIntegrationTests
         }
         finally
         {
-            KillQuietly(contained.Process.Id);
+            KillQuietly(contained.Process);
             if (int.TryParse(line, out var grandchild))
             {
                 KillQuietly(grandchild);
@@ -440,7 +456,7 @@ public sealed class ContainedProcessIntegrationTests
         }
         finally
         {
-            KillQuietly(contained.Process.Id);
+            KillQuietly(contained.Process);
         }
     }
 
@@ -456,7 +472,7 @@ public sealed class ContainedProcessIntegrationTests
         }
         finally
         {
-            KillQuietly(probe.Process.Id);
+            KillQuietly(probe.Process);
         }
 
         using var small = ContainedProcess.Start(Child("alloc", "16"), limits);
@@ -468,8 +484,8 @@ public sealed class ContainedProcessIntegrationTests
         }
         finally
         {
-            KillQuietly(small.Process.Id);
-            KillQuietly(large.Process.Id);
+            KillQuietly(small.Process);
+            KillQuietly(large.Process);
         }
     }
 
@@ -505,7 +521,7 @@ public sealed class ContainedProcessIntegrationTests
         }
         finally
         {
-            KillQuietly(contained.Process.Id);
+            KillQuietly(contained.Process);
         }
     }
 
@@ -531,7 +547,7 @@ public sealed class ContainedProcessIntegrationTests
         }
         finally
         {
-            KillQuietly(contained.Process.Id);
+            KillQuietly(contained.Process);
         }
     }
 
@@ -557,7 +573,7 @@ public sealed class ContainedProcessIntegrationTests
         }
         finally
         {
-            KillQuietly(contained.Process.Id);
+            KillQuietly(contained.Process);
         }
     }
 }
