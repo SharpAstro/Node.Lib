@@ -1,0 +1,450 @@
+using System.Collections.Immutable;
+using System.Diagnostics;
+using Node.Lib.Processes;
+using Shouldly;
+using Xunit;
+
+namespace Node.Lib.Tests;
+
+/// <summary>
+/// ContainedProcess's decisions for Windows, Linux and macOS, all on this one machine: the planners are pure and a fake
+/// OS layer stands in for the real ones. No real process is started.
+/// </summary>
+public sealed class ContainedProcessTests
+{
+    private static ContainmentCapabilities Windows(bool job = true, bool eco = true, bool rate = true, string? why = null) => new()
+    {
+        Os = ContainmentOsKind.Windows, JobObject = job, JobObjectReason = why, CpuRateControl = rate, EcoQos = eco, ProcessorCount = 8,
+    };
+
+    private static ContainmentCapabilities Linux(bool systemd = true, bool setpriv = true, bool nice = true, bool ionice = true) => new()
+    {
+        Os = ContainmentOsKind.Linux, SystemdRun = systemd, Setpriv = setpriv, Nice = nice, Ionice = ionice, ProcessorCount = 8,
+    };
+
+    private static ContainmentCapabilities Mac(bool taskpolicy = true) => new() { Os = ContainmentOsKind.MacOS, Taskpolicy = taskpolicy };
+
+    private static ContainmentPlan Plan(ProcessLimits limits, ContainmentCapabilities caps, ContainmentMode mode = ContainmentMode.Start) =>
+        ContainmentPlanner.For(caps.Os).Plan(limits, caps, mode);
+
+    private static readonly ProcessLimits Everything = new()
+    {
+        CpuCapPercent = 50, MemoryMaxBytes = 1L << 30, Background = true, EfficiencyCores = true,
+    };
+
+    // Validation
+
+    [Theory]
+    [InlineData(0.0)]
+    [InlineData(-5.0)]
+    [InlineData(100.5)]
+    [InlineData(double.NaN)]
+    public void ACpuCapOutsideZeroToHundredIsRefused(double cap) =>
+        Should.Throw<ArgumentOutOfRangeException>(() => new ProcessLimits { CpuCapPercent = cap }.Validate());
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(10001)]
+    public void AWeightOutsideTheCgroupRangeIsRefused(int weight) =>
+        Should.Throw<ArgumentOutOfRangeException>(() => new ProcessLimits { CpuWeight = weight }.Validate());
+
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(-1L)]
+    public void AMemoryCeilingMustBePositive(long bytes) =>
+        Should.Throw<ArgumentOutOfRangeException>(() => new ProcessLimits { MemoryMaxBytes = bytes }.Validate());
+
+    [Fact]
+    public void TheEdgesOfEachRangeAreAccepted()
+    {
+        new ProcessLimits { CpuCapPercent = 100, CpuWeight = 1, MemoryMaxBytes = 1 }.Validate();
+        new ProcessLimits { CpuCapPercent = 0.01, CpuWeight = 10000 }.Validate();
+    }
+
+    [Fact]
+    public void DiesWithParentDefaultsToTrueAndNothingElseIsAsked()
+    {
+        var limits = new ProcessLimits();
+        limits.DiesWithParent.ShouldBeTrue();
+        limits.CpuCapPercent.ShouldBeNull();
+        limits.Background.ShouldBeFalse();
+    }
+
+    [Fact]
+    public void StartRefusesAnInvalidLimitBeforeTouchingTheOs()
+    {
+        var os = new FakeOs(Windows());
+        Should.Throw<ArgumentOutOfRangeException>(() => ContainedProcess.Start(new ProcessStartInfo("x"), new ProcessLimits { CpuCapPercent = 0 }, os));
+        os.Launched.ShouldBeNull();
+    }
+
+    // Windows
+
+    [Fact]
+    public void WindowsAppliesEveryLimitThroughAJobObject()
+    {
+        var plan = Plan(Everything, Windows());
+
+        plan.Steps.Select(s => s.Kind).ShouldBe([
+            ContainmentStepKind.CreateJob,
+            ContainmentStepKind.CpuHardCap,
+            ContainmentStepKind.JobMemoryLimit,
+            ContainmentStepKind.PriorityBelowNormal,
+            ContainmentStepKind.MemoryPriorityLow,
+            ContainmentStepKind.EcoQos,
+            ContainmentStepKind.KillOnClose,
+        ]);
+        plan.Steps.Single(s => s.Kind == ContainmentStepKind.CpuHardCap).Value.ShouldBe(5000); // hundredths of a percent
+        plan.Steps.Single(s => s.Kind == ContainmentStepKind.JobMemoryLimit).Value.ShouldBe(1L << 30);
+        plan.Wrapper.ShouldBeEmpty();
+        plan.Report.AllApplied.ShouldBeTrue();
+        plan.Report.CoversChildTree.ShouldBeTrue();
+        plan.Report.HasEscapeWindow.ShouldBeFalse();
+    }
+
+    [Fact]
+    public void WindowsScalesAWeightToTheJobsOneToNineAndNeverUsesBothWithACap()
+    {
+        var weightOnly = Plan(new ProcessLimits { CpuWeight = 5000 }, Windows());
+        weightOnly.Steps.Single(s => s.Kind == ContainmentStepKind.CpuWeight).Value.ShouldBe(5);
+        Plan(new ProcessLimits { CpuWeight = 1 }, Windows()).Steps.Single(s => s.Kind == ContainmentStepKind.CpuWeight).Value.ShouldBe(1);
+        Plan(new ProcessLimits { CpuWeight = 10000 }, Windows()).Steps.Single(s => s.Kind == ContainmentStepKind.CpuWeight).Value.ShouldBe(9);
+
+        var both = Plan(new ProcessLimits { CpuCapPercent = 30, CpuWeight = 500 }, Windows());
+        both.Steps.ShouldNotContain(s => s.Kind == ContainmentStepKind.CpuWeight);
+        both.Report.Of(ContainedLimit.CpuCap)!.Status.ShouldBe(LimitStatus.Applied);
+        both.Report.Of(ContainedLimit.CpuWeight)!.Status.ShouldBe(LimitStatus.NotApplied);
+    }
+
+    [Fact]
+    public void WindowsWithANestedJobRefusedKeepsPriorityAndSaysTheRest()
+    {
+        var plan = Plan(Everything, Windows(job: false, why: "the parent's job forbids a nested job"));
+
+        plan.Steps.ShouldNotContain(s => s.Kind == ContainmentStepKind.CreateJob);
+        foreach (var limit in new[] { ContainedLimit.CpuCap, ContainedLimit.MemoryMax, ContainedLimit.DiesWithParent })
+        {
+            var outcome = plan.Report.Of(limit)!;
+            outcome.Status.ShouldBe(LimitStatus.NotAvailable);
+            outcome.Reason.ShouldBe("the parent's job forbids a nested job");
+        }
+        plan.Report.Of(ContainedLimit.Background)!.Status.ShouldBe(LimitStatus.Applied);
+        plan.Report.Of(ContainedLimit.EfficiencyCores)!.Status.ShouldBe(LimitStatus.Applied);
+        plan.Report.CoversChildTree.ShouldBeFalse();
+    }
+
+    [Fact]
+    public void WindowsAppliesEfficiencyCoresOnlyThroughEcoQos()
+    {
+        var limits = new ProcessLimits { EfficiencyCores = true, DiesWithParent = false };
+
+        var with = Plan(limits, Windows(eco: true));
+        with.Steps.Select(s => s.Kind).ShouldBe([ContainmentStepKind.EcoQos]);
+        with.Report.Of(ContainedLimit.EfficiencyCores)!.Status.ShouldBe(LimitStatus.Applied);
+
+        var without = Plan(limits, Windows(eco: false));
+        without.Steps.ShouldBeEmpty();
+        without.Report.Of(ContainedLimit.EfficiencyCores)!.Status.ShouldBe(LimitStatus.NotAvailable);
+    }
+
+    [Fact]
+    public void WindowsWithoutCpuRateControlSaysSoAndStillCapsMemory()
+    {
+        var plan = Plan(new ProcessLimits { CpuCapPercent = 50, MemoryMaxBytes = 100 }, Windows(rate: false));
+        plan.Report.Of(ContainedLimit.CpuCap)!.Status.ShouldBe(LimitStatus.NotAvailable);
+        plan.Report.Of(ContainedLimit.MemoryMax)!.Status.ShouldBe(LimitStatus.Applied);
+    }
+
+    [Fact]
+    public void WindowsAskingForNothingMakesNoJob()
+    {
+        var plan = Plan(new ProcessLimits { DiesWithParent = false }, Windows());
+        plan.Steps.ShouldBeEmpty();
+        plan.Report.Outcomes.ShouldBeEmpty();
+    }
+
+    // Linux
+
+    [Fact]
+    public void LinuxWrapsInScopeThenSetprivThenNiceThenIonice()
+    {
+        var plan = Plan(new ProcessLimits { CpuCapPercent = 50, CpuWeight = 200, MemoryMaxBytes = 2048, Background = true }, Linux());
+
+        plan.Wrapper.ShouldBe([
+            "systemd-run", "--user", "--scope", "--quiet",
+            "-p", "CPUQuota=400%", // 50% of 8 processors
+            "-p", "CPUWeight=200",
+            "-p", "MemoryMax=2048",
+            "--",
+            "setpriv", "--pdeathsig", "KILL",
+            "nice", "-n", "10",
+            "ionice", "-c3",
+        ]);
+        plan.Report.AllApplied.ShouldBeTrue();
+        plan.Report.CoversChildTree.ShouldBeTrue();
+        plan.Steps.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void LinuxNeverAsksForAnAddressSpaceLimit()
+    {
+        var plan = Plan(Everything, Linux());
+        string.Join(' ', plan.Wrapper).ShouldNotContain("ulimit");
+        string.Join(' ', plan.Wrapper).ShouldNotContain("RLIMIT");
+        string.Join(' ', plan.Wrapper).ShouldNotContain("LimitAS");
+        string.Join(' ', plan.Wrapper).ShouldContain("MemoryMax=");
+    }
+
+    [Fact]
+    public void LinuxWithoutSystemdKeepsPriorityAndSaysCapsAreNotAvailable()
+    {
+        var plan = Plan(Everything, Linux(systemd: false));
+
+        plan.Wrapper.ShouldBe(["setpriv", "--pdeathsig", "KILL", "nice", "-n", "10", "ionice", "-c3"]);
+        foreach (var limit in new[] { ContainedLimit.CpuCap, ContainedLimit.MemoryMax })
+        {
+            var outcome = plan.Report.Of(limit)!;
+            outcome.Status.ShouldBe(LimitStatus.NotAvailable);
+            outcome.Reason!.ShouldContain("systemd");
+        }
+        plan.Report.Of(ContainedLimit.Background)!.Status.ShouldBe(LimitStatus.Applied);
+        plan.Report.CoversChildTree.ShouldBeFalse();
+    }
+
+    [Fact]
+    public void LinuxSaysWhatAMissingToolCosts()
+    {
+        var plan = Plan(Everything, Linux(setpriv: false, ionice: false));
+        plan.Wrapper.ShouldNotContain("setpriv");
+        plan.Wrapper.ShouldNotContain("ionice");
+        plan.Report.Of(ContainedLimit.DiesWithParent)!.Status.ShouldBe(LimitStatus.NotAvailable);
+        plan.Report.Of(ContainedLimit.Background)!.Reason!.ShouldContain("ionice");
+        plan.NeedsLongLivedLauncherThread.ShouldBeFalse();
+
+        var noNice = Plan(new ProcessLimits { Background = true }, Linux(nice: false));
+        noNice.Report.Of(ContainedLimit.Background)!.Status.ShouldBe(LimitStatus.NotAvailable);
+    }
+
+    [Fact]
+    public void LinuxPdeathsigTiesToTheStartingThreadSoTheLayerMustKeepOneAlive()
+    {
+        var plan = Plan(new ProcessLimits(), Linux());
+        plan.NeedsLongLivedLauncherThread.ShouldBeTrue();
+        plan.Report.Of(ContainedLimit.DiesWithParent)!.Reason!.ShouldContain("thread");
+
+        Plan(new ProcessLimits { DiesWithParent = false }, Linux()).NeedsLongLivedLauncherThread.ShouldBeFalse();
+    }
+
+    [Fact]
+    public void LinuxHasNoEfficiencyCores()
+    {
+        var plan = Plan(new ProcessLimits { EfficiencyCores = true, DiesWithParent = false }, Linux());
+        plan.Report.Of(ContainedLimit.EfficiencyCores)!.Status.ShouldBe(LimitStatus.NotAvailable);
+    }
+
+    [Fact]
+    public void LinuxContainingARunningProcessSetsPriorityInPlaceAndSaysTheRestCannot()
+    {
+        var plan = Plan(Everything, Linux(), ContainmentMode.Contain);
+
+        plan.Wrapper.ShouldBeEmpty();
+        plan.Steps.Select(s => s.Kind).ShouldBe([ContainmentStepKind.SetNice, ContainmentStepKind.SetIoIdle]);
+        plan.Report.HasEscapeWindow.ShouldBeTrue();
+        plan.Report.Of(ContainedLimit.CpuCap)!.Status.ShouldBe(LimitStatus.NotAvailable);
+        plan.Report.Of(ContainedLimit.MemoryMax)!.Status.ShouldBe(LimitStatus.NotAvailable);
+        plan.Report.Of(ContainedLimit.DiesWithParent)!.Status.ShouldBe(LimitStatus.NotAvailable);
+        plan.Report.Of(ContainedLimit.Background)!.Status.ShouldBe(LimitStatus.Applied);
+    }
+
+    // macOS
+
+    [Fact]
+    public void MacOsHasBackgroundAndAParentKillButNoCaps()
+    {
+        var plan = Plan(Everything, Mac());
+
+        plan.Wrapper.ShouldBe(["taskpolicy", "-b"]);
+        plan.ParentKillsOnExit.ShouldBeTrue();
+        plan.Report.Of(ContainedLimit.CpuCap)!.Status.ShouldBe(LimitStatus.NotAvailable);
+        plan.Report.Of(ContainedLimit.MemoryMax)!.Status.ShouldBe(LimitStatus.NotAvailable);
+        plan.Report.Of(ContainedLimit.EfficiencyCores)!.Status.ShouldBe(LimitStatus.NotAvailable);
+        plan.Report.Of(ContainedLimit.Background)!.Status.ShouldBe(LimitStatus.Applied);
+        var dies = plan.Report.Of(ContainedLimit.DiesWithParent)!;
+        dies.Status.ShouldBe(LimitStatus.Applied);
+        dies.Reason!.ShouldContain("exits in order");
+        plan.Report.CoversChildTree.ShouldBeFalse();
+    }
+
+    [Fact]
+    public void MacOsWithNoTaskpolicySaysBackgroundIsNotAvailableAndAContainedProcessUsesSetpriority()
+    {
+        var start = Plan(new ProcessLimits { Background = true }, Mac(taskpolicy: false));
+        start.Wrapper.ShouldBeEmpty();
+        start.Report.Of(ContainedLimit.Background)!.Status.ShouldBe(LimitStatus.NotAvailable);
+
+        var contain = Plan(new ProcessLimits { Background = true }, Mac(taskpolicy: false), ContainmentMode.Contain);
+        contain.Steps.Select(s => s.Kind).ShouldBe([ContainmentStepKind.SetDarwinBackground]);
+        contain.Report.Of(ContainedLimit.Background)!.Status.ShouldBe(LimitStatus.Applied);
+        contain.Report.HasEscapeWindow.ShouldBeTrue();
+    }
+
+    [Fact]
+    public void MacOsWithAWeightOnlySaysItIsNotAvailable()
+    {
+        var plan = Plan(new ProcessLimits { CpuWeight = 100, DiesWithParent = false }, Mac());
+        plan.Report.Of(ContainedLimit.CpuWeight)!.Status.ShouldBe(LimitStatus.NotAvailable);
+    }
+
+    // Wrapping the command
+
+    [Fact]
+    public void AWrapperGoesInFrontOfTheCommandAndItsArguments()
+    {
+        var plan = Plan(new ProcessLimits { Background = true, DiesWithParent = false }, Linux());
+        var start = new ProcessStartInfo("/usr/bin/work") { ArgumentList = { "--fast", "a b" } };
+
+        var (file, args) = plan.Wrap(start);
+
+        file.ShouldBe("nice");
+        args.ShouldBe(["-n", "10", "ionice", "-c3", "/usr/bin/work", "--fast", "a b"]);
+    }
+
+    [Fact]
+    public void WithoutAWrapperTheCommandIsUnchanged()
+    {
+        var plan = Plan(new ProcessLimits { DiesWithParent = false }, Linux());
+        var (file, args) = plan.Wrap(new ProcessStartInfo("work") { ArgumentList = { "x" } });
+        file.ShouldBe("work");
+        args.ShouldBe(["x"]);
+    }
+
+    [Fact]
+    public void AWrapperRefusesAnArgumentsString()
+    {
+        var plan = Plan(new ProcessLimits { Background = true }, Linux());
+        Should.Throw<ArgumentException>(() => plan.Wrap(new ProcessStartInfo("work") { Arguments = "x y" }));
+    }
+
+    // The report text
+
+    [Fact]
+    public void TheReportReadsAsLinesAnAppCanShow()
+    {
+        var report = Plan(Everything, Linux(systemd: false)).Report;
+        var text = report.Describe();
+
+        text.ShouldContain("CPU cap: not available (systemd-run --user is not available");
+        text.ShouldContain("memory ceiling: not available");
+        text.ShouldContain("background priority: applied (nice 10 and idle I/O class)");
+        text.ShouldContain("efficiency cores: not available");
+        text.ShouldContain("the limits do not cover the child's own children");
+        text.ShouldNotContain("already running");
+    }
+
+    [Fact]
+    public void AContainReportSaysItHasAnEscapeWindow()
+    {
+        var text = Plan(new ProcessLimits(), Windows(), ContainmentMode.Contain).Report.Describe();
+        text.ShouldContain("already running");
+        text.ShouldContain("dies with parent: applied");
+    }
+
+    [Fact]
+    public void AReportNamesOnlyTheLimitsThatWereAsked()
+    {
+        var report = Plan(new ProcessLimits { MemoryMaxBytes = 1, DiesWithParent = false }, Linux()).Report;
+        report.Outcomes.Select(o => o.Limit).ShouldBe([ContainedLimit.MemoryMax]);
+        report.Of(ContainedLimit.CpuCap).ShouldBeNull();
+    }
+
+    // The public flow through a fake OS layer
+
+    [Fact]
+    public void StartPlansProbesAndLaunchesThroughTheOsLayer()
+    {
+        var os = new FakeOs(Linux());
+        using var contained = ContainedProcess.Start(new ProcessStartInfo("work"), new ProcessLimits { MemoryMaxBytes = 4096 }, os);
+
+        os.Launched!.Wrapper.ShouldContain("MemoryMax=4096");
+        contained.Report.Of(ContainedLimit.MemoryMax)!.Status.ShouldBe(LimitStatus.Applied);
+        contained.Process.ShouldBeSameAs(os.Process);
+    }
+
+    [Fact]
+    public void ALimitThatFailsWhenMadeIsReportedNotApplied()
+    {
+        var os = new FakeOs(Windows())
+        {
+            Failures = new Dictionary<ContainedLimit, string> { [ContainedLimit.MemoryMax] = "AssignProcessToJobObject was denied" },
+        };
+        using var contained = ContainedProcess.Start(new ProcessStartInfo("work"), new ProcessLimits { MemoryMaxBytes = 4096 }, os);
+
+        var outcome = contained.Report.Of(ContainedLimit.MemoryMax)!;
+        outcome.Status.ShouldBe(LimitStatus.NotApplied);
+        outcome.Reason.ShouldBe("AssignProcessToJobObject was denied");
+        contained.Report.CoversChildTree.ShouldBeFalse();
+    }
+
+    [Fact]
+    public void ContainAdoptsARunningProcessAndReportsTheEscapeWindow()
+    {
+        var os = new FakeOs(Windows());
+        using var running = new Process();
+        using var contained = ContainedProcess.Contain(running, new ProcessLimits(), os);
+
+        os.Adopted.ShouldBeTrue();
+        contained.Report.HasEscapeWindow.ShouldBeTrue();
+        contained.Process.ShouldBeSameAs(running);
+    }
+
+    [Fact]
+    public void ReleaseClearsDiesWithParentOnceAndDisposeLeavesTheGroupToTheLayer()
+    {
+        var os = new FakeOs(Windows());
+        var contained = ContainedProcess.Start(new ProcessStartInfo("work"), new ProcessLimits(), os);
+
+        contained.Release();
+        contained.Release();
+        os.Released.ShouldBe(1);
+
+        contained.Dispose();
+        os.Group.Disposed.ShouldBeTrue();
+    }
+
+    [Fact]
+    public void WithoutARealOsLayerYetStartSaysSo() =>
+        Should.Throw<PlatformNotSupportedException>(() => ContainedProcess.Start(new ProcessStartInfo("work"), new ProcessLimits()));
+
+    private sealed class FakeGroup : IDisposable
+    {
+        public bool Disposed { get; private set; }
+        public void Dispose() => Disposed = true;
+    }
+
+    private sealed class FakeOs(ContainmentCapabilities caps) : IContainmentOs
+    {
+        public ContainmentOsKind Kind => caps.Os;
+        public ContainmentPlan? Launched { get; private set; }
+        public bool Adopted { get; private set; }
+        public int Released { get; private set; }
+        public FakeGroup Group { get; } = new();
+        public Process Process { get; } = new();
+        public IReadOnlyDictionary<ContainedLimit, string> Failures { get; init; } = new Dictionary<ContainedLimit, string>();
+
+        public ContainmentCapabilities Probe() => caps;
+
+        public ContainmentLaunch Launch(ProcessStartInfo start, ContainmentPlan plan)
+        {
+            Launched = plan;
+            return new ContainmentLaunch { Process = Process, Group = Group, Failures = Failures };
+        }
+
+        public ContainmentLaunch Adopt(Process process, ContainmentPlan plan)
+        {
+            Adopted = true;
+            return new ContainmentLaunch { Process = process, Group = Group, Failures = Failures };
+        }
+
+        public void Release(IDisposable? group) => Released++;
+    }
+}
