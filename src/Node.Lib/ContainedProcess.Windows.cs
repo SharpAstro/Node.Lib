@@ -492,7 +492,14 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
 
     /// <summary>The raw throttling masks, read back; null when the call fails.</summary>
     internal static (uint Control, uint State)? ReadPowerThrottling(nint process) =>
-        GetProcessInformation(process, ProcessPowerThrottling, out PowerThrottlingState state, 12) ? (state.ControlMask, state.StateMask) : null;
+        ReadThrottling(process) is { } state ? (state.ControlMask, state.StateMask) : null;
+
+    // The query takes the structure's Version as input; a zeroed one is refused as an invalid parameter.
+    private static PowerThrottlingState? ReadThrottling(nint process)
+    {
+        var state = new PowerThrottlingState { Version = 1 };
+        return GetProcessInformation(process, ProcessPowerThrottling, ref state, 12) ? state : null;
+    }
 
     /// <summary>The process's memory priority, read back; null when the call fails.</summary>
     internal static uint? ReadMemoryPriority(nint process) =>
@@ -583,7 +590,7 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool GetProcessInformation(nint process, int informationClass, out PowerThrottlingState information, int size);
+    private static partial bool GetProcessInformation(nint process, int informationClass, ref PowerThrottlingState information, int size);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
