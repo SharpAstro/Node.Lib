@@ -112,12 +112,14 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
         return new ContainmentLaunch { Process = process, Group = job, Failures = failures };
     }
 
-    public void Release(IDisposable? group)
+    public LimitOutcome Release(IDisposable? group)
     {
         if (group is WindowsJob job)
         {
             job.ClearKillOnClose();
+            return LimitOutcome.Applied(ContainedLimit.DiesWithParent, "the job no longer kills the child when its handle closes");
         }
+        return LimitOutcome.Applied(ContainedLimit.DiesWithParent, "nothing tied the child to its parent");
     }
 
     /// <summary>Applies the plan's steps to a process (suspended or running) and returns the job that holds it, if any.</summary>

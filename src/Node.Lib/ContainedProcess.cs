@@ -11,7 +11,7 @@ public sealed class ContainedProcess : IDisposable
 {
     private readonly IContainmentOs _os;
     private IDisposable? _group;
-    private bool _released;
+    private LimitOutcome? _released;
 
     private ContainedProcess(ContainmentLaunch launch, ContainmentReport report, IContainmentOs os)
     {
@@ -80,17 +80,12 @@ public sealed class ContainedProcess : IDisposable
 
     /// <summary>
     /// Clears dies-with-parent, so a graceful stop of the parent leaves the child to finish (pilot's graceful node
-    /// stop). Dispose after a release no longer ends the child. Does nothing twice.
+    /// stop). Dispose after a release no longer ends the child. Does nothing twice and says the same the second time.
+    /// The result is the dies-with-parent limit after the call: <see cref="LimitStatus.Applied"/> when it was cleared,
+    /// <see cref="LimitStatus.NotApplied"/> when it could not be (Linux <c>PR_SET_PDEATHSIG</c> cannot be cleared from
+    /// outside the child, so the child still dies with its parent).
     /// </summary>
-    public void Release()
-    {
-        if (_released)
-        {
-            return;
-        }
-        _released = true;
-        _os.Release(_group);
-    }
+    public LimitOutcome Release() => _released ??= _os.Release(_group);
 
     public void Dispose()
     {
@@ -103,12 +98,16 @@ public sealed class ContainedProcess : IDisposable
     }
 }
 
-/// <summary>The OS layer of this system. Windows has its job object layer; the systemd and setpriv wrappers and taskpolicy are the next leg's.</summary>
+/// <summary>The OS layer of this system: the Windows job object layer, or the Unix wrappers (systemd-run, setpriv, nice, ionice, taskpolicy).</summary>
 internal static class ContainmentHost
 {
     public static IContainmentOs Current() =>
         OperatingSystem.IsWindows()
             ? new WindowsContainmentOs()
-            // The Linux and macOS layers are the next leg's.
-            : throw new PlatformNotSupportedException("ContainedProcess has no Linux or macOS layer yet; it is a later leg of flight NOD4.");
+            : OperatingSystem.IsLinux() || OperatingSystem.IsMacOS()
+                ? Unix.Value
+                : throw new PlatformNotSupportedException("ContainedProcess runs on Windows, Linux and macOS.");
+
+    // One Unix layer per process, so the tools are probed once.
+    private static readonly Lazy<UnixContainmentOs> Unix = new(() => new UnixContainmentOs());
 }
