@@ -413,9 +413,22 @@ internal sealed class UnixContainmentOs : IContainmentOs
         {
             groups = [.. KillOnExit];
         }
+        KillEach(groups, group => group.KillNow());
+    }
+
+    /// <summary>Runs the kill on every group, so one that throws cannot leave the others running when the parent exits.</summary>
+    internal static void KillEach(IEnumerable<UnixGroup> groups, Action<UnixGroup> kill)
+    {
         foreach (var group in groups)
         {
-            group.KillNow();
+            try
+            {
+                kill(group);
+            }
+            catch (Exception)
+            {
+                // The process is exiting: nothing can be reported, and the next group still has to be killed.
+            }
         }
     }
 

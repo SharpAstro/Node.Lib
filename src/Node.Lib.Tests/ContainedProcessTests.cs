@@ -506,9 +506,39 @@ public sealed class ContainedProcessTests
         forgotten.ShouldBe(1);
         group.KillsOnExit.ShouldBeFalse();
 
-        var throwing = new UnixGroup(null, killOnExit: true, pdeathsig: false, forget: _ => throw new InvalidOperationException("forget"));
+        // The failing step runs after StopKilling: the group must already have stopped killing when forgetting is attempted.
+        bool? killingWhenForgetting = null;
+        var throwing = new UnixGroup(null, killOnExit: true, pdeathsig: false, forget: g =>
+        {
+            killingWhenForgetting = g.KillsOnExit;
+            throw new InvalidOperationException("forget");
+        });
         Should.Throw<InvalidOperationException>(throwing.Dispose);
-        throwing.KillsOnExit.ShouldBeFalse("stopped killing before the failing step");
+        killingWhenForgetting.ShouldBe(false, "StopKilling ran before the failing step");
+        throwing.KillsOnExit.ShouldBeFalse();
+    }
+
+    [Fact]
+    public void KillingTheGroupsOnExitGoesOnPastOneThatThrows()
+    {
+        var groups = new[]
+        {
+            new UnixGroup(null, killOnExit: true, pdeathsig: false),
+            new UnixGroup(null, killOnExit: true, pdeathsig: false),
+            new UnixGroup(null, killOnExit: true, pdeathsig: false),
+        };
+        var killed = new List<UnixGroup>();
+
+        UnixContainmentOs.KillEach(groups, g =>
+        {
+            killed.Add(g);
+            if (g == groups[0])
+            {
+                throw new InvalidOperationException("kill");
+            }
+        });
+
+        killed.ShouldBe(groups);
     }
 
     [Fact]
