@@ -166,6 +166,23 @@ internal static class ContainmentPlanner
         _ => new MacContainmentPlanner(),
     };
 
+    /// <summary>
+    /// The limits a failed job step leaves unapplied. PriorityBelowNormal is left out: Background is decided only by the direct
+    /// SetPriorityClass and memory-priority calls, which hold even when the job (or a nested one) is refused.
+    /// </summary>
+    internal static IReadOnlyList<(ContainedLimit Limit, string Reason)> JobFailures(IEnumerable<ContainmentStepKind> steps, string reason) =>
+        [.. steps.Where(k => k != ContainmentStepKind.PriorityBelowNormal).Select(k => (LimitOf(k), reason)).DistinctBy(f => f.Item1)];
+
+    internal static ContainedLimit LimitOf(ContainmentStepKind kind) => kind switch
+    {
+        ContainmentStepKind.KillOnClose => ContainedLimit.DiesWithParent,
+        ContainmentStepKind.CpuHardCap => ContainedLimit.CpuCap,
+        ContainmentStepKind.CpuWeight => ContainedLimit.CpuWeight,
+        ContainmentStepKind.JobMemoryLimit => ContainedLimit.MemoryMax,
+        ContainmentStepKind.PriorityBelowNormal or ContainmentStepKind.MemoryPriorityLow => ContainedLimit.Background,
+        _ => ContainedLimit.EfficiencyCores,
+    };
+
     internal static ContainmentReport Report(IEnumerable<LimitOutcome> outcomes, bool coversChildTree, ContainmentMode mode) => new()
     {
         Outcomes = [.. outcomes],
@@ -321,6 +338,9 @@ internal sealed class LinuxContainmentPlanner : IContainmentPlanner
             {
                 wrapper.Add("-p");
                 wrapper.Add($"MemoryMax={memory}");
+                // MemoryMax alone makes the kernel reclaim into swap; with swap this is slowed, not stopped. Swap capped at 0 makes it a ceiling.
+                wrapper.Add("-p");
+                wrapper.Add("MemorySwapMax=0");
             }
             wrapper.Add("--");
         }
@@ -380,7 +400,8 @@ internal sealed class LinuxContainmentPlanner : IContainmentPlanner
                         steps.Add(new ContainmentStep(ContainmentStepKind.SetIoIdle, 0));
                     }
                 }
-                outcomes.Add(LimitOutcome.Applied(ContainedLimit.Background, caps.Ionice ? "nice 10 and idle I/O class" : "nice 10 only; ionice is not installed, so I/O priority is unchanged"));
+                var detail = caps.Ionice ? "nice 10 and idle I/O class" : "nice 10 only; ionice is not installed, so I/O priority is unchanged";
+                outcomes.Add(LimitOutcome.Applied(ContainedLimit.Background, start ? detail : detail + " (set on a running process: its main thread only, other threads keep their priority)"));
             }
         }
 
@@ -433,7 +454,7 @@ internal sealed class MacContainmentPlanner : IContainmentPlanner
             else if (mode == ContainmentMode.Contain)
             {
                 steps.Add(new ContainmentStep(ContainmentStepKind.SetDarwinBackground, 0));
-                outcomes.Add(LimitOutcome.Applied(ContainedLimit.Background, "setpriority on the running process"));
+                outcomes.Add(LimitOutcome.Applied(ContainedLimit.Background, "taskpolicy -b on the running process"));
             }
             else
             {

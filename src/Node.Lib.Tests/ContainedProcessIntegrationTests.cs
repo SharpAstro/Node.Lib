@@ -80,7 +80,7 @@ public sealed class ContainedProcessIntegrationTests
     {
         if (!OperatingSystem.IsWindows())
         {
-            Assert.Skip("The Linux and macOS layers of ContainedProcess are tested in their own leg; this case needs the Windows job object.");
+            Assert.Skip("This case needs the Windows job object.");
         }
     }
 
@@ -359,6 +359,7 @@ public sealed class ContainedProcessIntegrationTests
             var directory = await ScopeDirectory(contained.Process.Id);
 
             ReadCgroup(directory, "memory.max").ShouldBe((128L << 20).ToString());
+            ReadCgroup(directory, "memory.swap.max").ShouldBe("0", "MemoryMax alone is reclaimed into swap, not a ceiling");
             ReadCgroup(directory, "cpu.weight").ShouldBe("200");
             var cpuMax = ReadCgroup(directory, "cpu.max").Split(' ');
             // CPUQuota is a percent of one processor, the cap a percent of the machine: 25 percent of N processors.
@@ -401,20 +402,31 @@ public sealed class ContainedProcessIntegrationTests
     }
 
     [Fact]
-    public void OnLinuxBackgroundIsNiceTenAndIdleIoAndReleaseSaysPdeathsigStays()
+    public async Task OnLinuxBackgroundIsNiceTenAndIdleIoAndReleaseSaysPdeathsigStays()
     {
         NeedLinuxTool(c => c.Setpriv && c.Nice, "setpriv and nice");
         using var contained = ContainedProcess.Start(Child("sleep", "20"), new ProcessLimits { Background = true, EfficiencyCores = true });
         try
         {
-            contained.Process.PriorityClass.ShouldBe(ProcessPriorityClass.BelowNormal, "nice 10");
+            // Process.Start returns once setpriv has exec'd; nice and ionice exec a moment later, so wait (with a deadline) for them.
+            var wait = Stopwatch.StartNew();
+            while (wait.Elapsed < Deadline && ReadPriority(contained.Process) != ProcessPriorityClass.BelowNormal)
+            {
+                await Task.Delay(50, TestContext.Current.CancellationToken);
+            }
+            ReadPriority(contained.Process).ShouldBe(ProcessPriorityClass.BelowNormal, "nice 10");
             contained.Report.Of(ContainedLimit.Background)!.Status.ShouldBe(LimitStatus.Applied);
             contained.Report.Of(ContainedLimit.EfficiencyCores)!.Status.ShouldBe(LimitStatus.NotAvailable);
             contained.Report.Of(ContainedLimit.EfficiencyCores)!.Reason.ShouldNotBeNullOrWhiteSpace();
 
             if (UnixCapabilities().Ionice)
             {
-                new SystemUnixTools().Run("ionice", "-p", contained.Process.Id.ToString()).Output.ShouldContain("idle");
+                var pid = contained.Process.Id.ToString();
+                while (wait.Elapsed < Deadline && !new SystemUnixTools().Run("ionice", "-p", pid).Output.Contains("idle", StringComparison.Ordinal))
+                {
+                    await Task.Delay(50, TestContext.Current.CancellationToken);
+                }
+                new SystemUnixTools().Run("ionice", "-p", pid).Output.ShouldContain("idle");
             }
 
             contained.Release().Status.ShouldBe(LimitStatus.NotApplied);
@@ -423,6 +435,12 @@ public sealed class ContainedProcessIntegrationTests
         {
             KillQuietly(contained.Process.Id);
         }
+    }
+
+    private static ProcessPriorityClass ReadPriority(Process process)
+    {
+        process.Refresh();
+        return process.PriorityClass;
     }
 
     [Fact]

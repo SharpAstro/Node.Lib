@@ -194,6 +194,12 @@ internal sealed class UnixContainmentOs : IContainmentOs
             throw new ArgumentException("UserName and Verb are not honoured by a contained start.", nameof(start));
         }
 
+        // Windows takes Arguments through BuildCommandLine; here only ArgumentList survives, so a non-empty Arguments would be dropped silently.
+        if (!string.IsNullOrEmpty(start.Arguments))
+        {
+            throw new ArgumentException("Arguments is not honoured by a contained start on Linux and macOS; use ArgumentList.", nameof(start));
+        }
+
         var (file, arguments) = plan.Wrap(start);
         var wrapped = new ProcessStartInfo(file)
         {

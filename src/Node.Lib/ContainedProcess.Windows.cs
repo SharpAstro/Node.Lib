@@ -74,25 +74,48 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
         var info = CreateSuspended(commandLine, block, string.IsNullOrEmpty(start.WorkingDirectory) ? null : start.WorkingDirectory, start.CreateNoWindow, pipes);
         pipes.CloseChildEnds();
 
+        // On every failure path before the child runs, it is ended and the handles closed: a suspended child nobody owns must not stay.
+        void EndChild()
+        {
+            TerminateProcess(info.Process, 1);
+            CloseHandle(info.Thread);
+            CloseHandle(info.Process);
+        }
+
         // Opened by id while the child is still suspended, and while this handle is held, so the id cannot be reused.
-        var process = Process.GetProcessById(info.ProcessId);
-        // Taking the handle now lets Process read the exit code later; without it ExitCode refuses on a process found by id.
-        _ = process.SafeHandle;
+        Process process;
+        try
+        {
+            process = Process.GetProcessById(info.ProcessId);
+            // Taking the handle now lets Process read the exit code later; without it ExitCode refuses on a process found by id.
+            _ = process.SafeHandle;
+        }
+        catch
+        {
+            EndChild();
+            throw;
+        }
         var failures = new Dictionary<ContainedLimit, string>();
-        WindowsJob? job = null;
+        WindowsJob? job;
         try
         {
             job = Apply(info.Process, plan, failures);
         }
-        finally
+        catch
         {
-            if (ResumeThread(info.Thread) == uint.MaxValue)
-            {
-                failures[ContainedLimit.DiesWithParent] = $"ResumeThread failed: {new Win32Exception(Marshal.GetLastPInvokeError()).Message}";
-            }
-            CloseHandle(info.Thread);
-            CloseHandle(info.Process);
+            EndChild();
+            throw;
         }
+
+        if (ResumeThread(info.Thread) == uint.MaxValue)
+        {
+            var resumeError = new Win32Exception(Marshal.GetLastPInvokeError()).Message;
+            EndChild();
+            job?.Dispose();
+            throw new InvalidOperationException($"The contained child could not be resumed and was ended: ResumeThread failed: {resumeError}");
+        }
+        CloseHandle(info.Thread);
+        CloseHandle(info.Process);
 
         return new ContainmentLaunch
         {
@@ -116,7 +139,10 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
     {
         if (group is WindowsJob job)
         {
-            job.ClearKillOnClose();
+            if (!job.ClearKillOnClose(out var clearError))
+            {
+                return LimitOutcome.NotApplied(ContainedLimit.DiesWithParent, "the job still kills the child when its handle closes: " + clearError);
+            }
             return LimitOutcome.Applied(ContainedLimit.DiesWithParent, "the job no longer kills the child when its handle closes");
         }
         return LimitOutcome.Applied(ContainedLimit.DiesWithParent, "nothing tied the child to its parent");
@@ -137,9 +163,9 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
             job = WindowsJob.Create(out var createError);
             if (job is null)
             {
-                foreach (var step in jobLimits)
+                foreach (var (limit, why) in ContainmentPlanner.JobFailures(jobLimits.Select(s => s.Kind), createError!))
                 {
-                    Fail(LimitOf(step.Kind), createError!);
+                    Fail(limit, why);
                 }
                 jobLimits.Clear();
             }
@@ -153,9 +179,9 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
                         belowNormalPriority: extended.Any(s => s.Kind == ContainmentStepKind.PriorityBelowNormal),
                         out var limitError))
                 {
-                    foreach (var step in extended)
+                    foreach (var (limit, why) in ContainmentPlanner.JobFailures(extended.Select(s => s.Kind), limitError))
                     {
-                        Fail(LimitOf(step.Kind), limitError);
+                        Fail(limit, why);
                     }
                 }
 
@@ -163,7 +189,7 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
                 {
                     if (!job.SetCpuRate(step.Kind == ContainmentStepKind.CpuHardCap, (uint)step.Value, out var rateError))
                     {
-                        Fail(LimitOf(step.Kind), rateError);
+                        Fail(ContainmentPlanner.LimitOf(step.Kind), rateError);
                     }
                 }
 
@@ -171,9 +197,9 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
                 {
                     // A parent's job that refuses a nested one: every job limit is reported, none thrown.
                     var reason = Why("AssignProcessToJobObject") + " (a job this process already belongs to may forbid a nested one)";
-                    foreach (var step in jobLimits)
+                    foreach (var (limit, why) in ContainmentPlanner.JobFailures(jobLimits.Select(s => s.Kind), reason))
                     {
-                        Fail(LimitOf(step.Kind), reason);
+                        Fail(limit, why);
                     }
                 }
             }
@@ -208,16 +234,6 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
 
         return job;
     }
-
-    private static ContainedLimit LimitOf(ContainmentStepKind kind) => kind switch
-    {
-        ContainmentStepKind.KillOnClose => ContainedLimit.DiesWithParent,
-        ContainmentStepKind.CpuHardCap => ContainedLimit.CpuCap,
-        ContainmentStepKind.CpuWeight => ContainedLimit.CpuWeight,
-        ContainmentStepKind.JobMemoryLimit => ContainedLimit.MemoryMax,
-        ContainmentStepKind.PriorityBelowNormal or ContainmentStepKind.MemoryPriorityLow => ContainedLimit.Background,
-        _ => ContainedLimit.EfficiencyCores,
-    };
 
     private static void RefuseUnsupported(ProcessStartInfo start)
     {
@@ -560,6 +576,10 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
         [MarshalAs(UnmanagedType.Bool)] bool inheritHandles, uint creationFlags, char* environment, string? currentDirectory,
         ref StartupInfoEx startupInfo, out ProcessInformation processInformation);
 
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool TerminateProcess(nint process, uint exitCode);
+
     [LibraryImport("kernel32.dll", EntryPoint = "CreateJobObjectW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     internal static partial nint CreateJobObject(nint attributes, string? name);
 
@@ -712,15 +732,16 @@ internal sealed partial class WindowsJob : IDisposable
     }
 
     /// <summary>Clears kill-on-close and keeps every other limit.</summary>
-    public void ClearKillOnClose()
+    public bool ClearKillOnClose(out string error)
     {
+        error = "";
         if (_handle == 0)
         {
-            return;
+            return true;
         }
         var limits = _limits;
         limits.Basic.LimitFlags &= ~LimitKillOnJobClose;
-        Set(limits, out _);
+        return Set(limits, out error);
     }
 
     /// <summary>The limit flags and memory ceilings, read back from the job.</summary>
