@@ -128,6 +128,11 @@ internal sealed record ContainmentLaunch
 
     /// <summary>Limits that were planned but failed when made (a nested job refused, a call denied), with the reason.</summary>
     public IReadOnlyDictionary<ContainedLimit, string> Failures { get; init; } = new Dictionary<ContainedLimit, string>();
+
+    /// <summary>The parent ends of redirected standard streams (Windows pipes); null for a stream that was not redirected.</summary>
+    public Stream? StandardInput { get; init; }
+    public Stream? StandardOutput { get; init; }
+    public Stream? StandardError { get; init; }
 }
 
 /// <summary>What the OS can do and is asked. The real layers are the next legs'; tests use a fake.</summary>

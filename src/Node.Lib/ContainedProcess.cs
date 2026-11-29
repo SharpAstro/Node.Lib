@@ -13,13 +13,28 @@ public sealed class ContainedProcess : IDisposable
     private IDisposable? _group;
     private bool _released;
 
-    private ContainedProcess(Process process, ContainmentReport report, IContainmentOs os, IDisposable? group)
+    private ContainedProcess(ContainmentLaunch launch, ContainmentReport report, IContainmentOs os)
     {
-        Process = process;
+        Process = launch.Process;
         Report = report;
         _os = os;
-        _group = group;
+        _group = launch.Group;
+        StandardInput = launch.StandardInput;
+        StandardOutput = launch.StandardOutput;
+        StandardError = launch.StandardError;
     }
+
+    /// <summary>The write end of the child's stdin when <see cref="ProcessStartInfo.RedirectStandardInput"/> was set; otherwise null.</summary>
+    public Stream? StandardInput { get; }
+
+    /// <summary>The read end of the child's stdout when redirected; otherwise null. (<see cref="Process"/> has no streams of its own here.)</summary>
+    public Stream? StandardOutput { get; }
+
+    /// <summary>The read end of the child's stderr when redirected; otherwise null.</summary>
+    public Stream? StandardError { get; }
+
+    /// <summary>The group (a Windows job) the limits live in; for tests that read the limits back.</summary>
+    internal IDisposable? Group => _group;
 
     /// <summary>The started process.</summary>
     public Process Process { get; }
@@ -49,7 +64,7 @@ public sealed class ContainedProcess : IDisposable
 
         var plan = ContainmentPlanner.For(os.Kind).Plan(limits, os.Probe(), ContainmentMode.Start);
         var launch = os.Launch(start, plan);
-        return new ContainedProcess(launch.Process, plan.Report.WithFailures(launch.Failures), os, launch.Group);
+        return new ContainedProcess(launch, plan.Report.WithFailures(launch.Failures), os);
     }
 
     internal static ContainedProcess Contain(Process process, ProcessLimits limits, IContainmentOs os)
@@ -60,7 +75,7 @@ public sealed class ContainedProcess : IDisposable
 
         var plan = ContainmentPlanner.For(os.Kind).Plan(limits, os.Probe(), ContainmentMode.Contain);
         var launch = os.Adopt(process, plan);
-        return new ContainedProcess(launch.Process, plan.Report.WithFailures(launch.Failures), os, launch.Group);
+        return new ContainedProcess(launch, plan.Report.WithFailures(launch.Failures), os);
     }
 
     /// <summary>
@@ -81,14 +96,19 @@ public sealed class ContainedProcess : IDisposable
     {
         _group?.Dispose();
         _group = null;
+        StandardInput?.Dispose();
+        StandardOutput?.Dispose();
+        StandardError?.Dispose();
         Process.Dispose();
     }
 }
 
-/// <summary>The OS layer of this system. The real layers (job object, systemd and setpriv wrappers, taskpolicy) are the next legs'.</summary>
+/// <summary>The OS layer of this system. Windows has its job object layer; the systemd and setpriv wrappers and taskpolicy are the next leg's.</summary>
 internal static class ContainmentHost
 {
     public static IContainmentOs Current() =>
-        // Leg windows-layer, leg unix-layer: the real IContainmentOs per OS replaces this throw.
-        throw new PlatformNotSupportedException("ContainedProcess has no OS layer yet; the Windows, Linux and macOS layers are later legs of flight NOD4.");
+        OperatingSystem.IsWindows()
+            ? new WindowsContainmentOs()
+            // The Linux and macOS layers are the next leg's.
+            : throw new PlatformNotSupportedException("ContainedProcess has no Linux or macOS layer yet; it is a later leg of flight NOD4.");
 }
