@@ -1,0 +1,29 @@
+name: Integration
+
+# On demand only: real limits and real processes, never on push or pull_request.
+on:
+  workflow_dispatch:
+
+env:
+  DOTNET_NOLOGO: 1
+
+jobs:
+  integration:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, windows-latest ]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/setup-dotnet@v6
+      with:
+        dotnet-version: 10.0.x
+    - name: Build
+      run: dotnet build -c Release
+    - name: Integration tests
+      # Detailed verbosity so a skipped case shows its reason.
+      run: dotnet test src/Node.Lib.Tests -c Release --no-build --filter "Category=Integration" --logger "console;verbosity=detailed"

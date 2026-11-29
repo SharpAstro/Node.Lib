@@ -4,6 +4,11 @@
 Kestrel side (the socket host and `ListenOnNodeNetwork`, the local-only-aware TCP listen). `Node.Lib` also holds
 `DetachedProcess` (namespace `Node.Lib.Processes`), which starts a node so it outlives its client, and so needs `AllowUnsafeBlocks` for its Windows
 `CreateProcessW` call. See `README.md` for what is in each and who uses them (pilot, tianwen).
+`ContainedProcess` (same namespace, with `ProcessLimits`) starts a child under CPU, memory, background-priority and dies-with-parent
+limits and reports which held; it is to replace pilot's `KillOnCloseJob` and tianwen's `AscomHostJob` and workbench worker.
+
+Tests that need real limits or real processes carry `[Trait("Category", "Integration")]`; the CI test step leaves them out, and
+`.github/workflows/integration.yml` (workflow_dispatch only, ubuntu and windows) runs them on demand.
 
 ## Build & test
 

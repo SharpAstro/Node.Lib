@@ -5,7 +5,7 @@ design). Two packages:
 
 | Assembly | What | Depends on |
 | --- | --- | --- |
-| `Node.Lib` | `NodeSocketLocation` (where an application's per-user socket and data folder are; `Resolve`, `TryGetNamed`, the `sun_path` limit, the lock path, the socket-connected HTTP handler, a listening probe) and `NodeLock` (one node per socket, cleared and bound only by its holder); `CircularBuffer<T>` (a lock-free ring of the most recent items, with how many were ever added, so a client asks for only what it lacks: a notification feed, a job's last lines); `LocalOnlyMode` (a process binds nothing but loopback and its socket: an app's environment variable or `--local-only`, decided once); `WebSocketEventQueue` (one event-stream client's bounded queue and its one sender: a write never waits, order holds, a stalled send ends and the client is dropped); `DetachedProcess` (in `Node.Lib.Processes`; starts a node so it outlives its client: on Windows it breaks away from the client's job, has no window and its own process group, and says whether it could, `OutlivesClient`) | nothing |
+| `Node.Lib` | `NodeSocketLocation` (where an application's per-user socket and data folder are; `Resolve`, `TryGetNamed`, the `sun_path` limit, the lock path, the socket-connected HTTP handler, a listening probe) and `NodeLock` (one node per socket, cleared and bound only by its holder); `CircularBuffer<T>` (a lock-free ring of the most recent items, with how many were ever added, so a client asks for only what it lacks: a notification feed, a job's last lines); `LocalOnlyMode` (a process binds nothing but loopback and its socket: an app's environment variable or `--local-only`, decided once); `WebSocketEventQueue` (one event-stream client's bounded queue and its one sender: a write never waits, order holds, a stalled send ends and the client is dropped); `DetachedProcess` (in `Node.Lib.Processes`; starts a node so it outlives its client: on Windows it breaks away from the client's job, has no window and its own process group, and says whether it could, `OutlivesClient`); `ContainedProcess` and `ProcessLimits` (also in `Node.Lib.Processes`; starts a child under stated limits: CPU, memory, background priority, dies with its parent; on Windows a job object, on Linux a systemd user scope with `setpriv`, `nice` and `ionice`, on macOS `taskpolicy`; its report says which limits held and which fell back) | nothing |
 | `Node.Lib.Hosting` | `NodeSocketHosting`: Kestrel on the socket the lock admits it to, owner-only on Unix, and `ListenOnNodeNetwork`, a TCP listen on every address that binds only when the process's `LocalOnlyMode` allows it and says whether it did; `NodeAccessGate`: seeing is free, commands need control (a node's `NodeAccessPolicy` says which route is open, a command or this machine's, and checks the grant), the socket passes untouched | ASP.NET Core |
 
 A client takes `Node.Lib` alone, so it never carries ASP.NET.
@@ -18,6 +18,7 @@ A client takes `Node.Lib` alone, so it never carries ASP.NET.
 - **tianwen**: `TianWen.Hosting.Contracts.Api.NodeSocket` is its names over a `NodeSocketLocation` under its own data
   root (`() => TianWenDataRoot.Directory.FullName`); its clients ask `TryGetNamed`; the node takes the lock and hosting
   from here.
+- **ContainedProcess** is to replace pilot's `KillOnCloseJob`, tianwen's `AscomHostJob` and tianwen's workbench worker; each is its own flight in that repo.
 - Both nodes' `EventHub`s put each client's events on a `WebSocketEventQueue` and keep their own policy: pilot resumes a
   dropped client from the last delta it applied, tianwen's resyncs by polling and keeps its two pools and presence.
 
@@ -32,5 +33,6 @@ file store is LAN.Lib's `LanGrantFile`.)
 
 ```bash
 dotnet build
-dotnet test src/Node.Lib.Tests
+dotnet test src/Node.Lib.Tests --filter "Category!=Integration"
+dotnet test src/Node.Lib.Tests --filter "Category=Integration"   # real limits and processes, on demand
 ```
