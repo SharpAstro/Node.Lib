@@ -167,7 +167,7 @@ public sealed class ContainedProcessIntegrationTests
             WindowsContainmentOs.ReadMemoryPriority(handle).ShouldBe(2u, "low memory priority");
             if (contained.Report.Of(ContainedLimit.EfficiencyCores) is { Status: LimitStatus.Applied })
             {
-                WindowsContainmentOs.IsEcoQosOn(handle).ShouldBeTrue();
+                WindowsContainmentOs.IsEcoQosOn(handle).ShouldBeTrue($"masks read back: {WindowsContainmentOs.ReadPowerThrottling(handle)}");
             }
             contained.Report.Of(ContainedLimit.Background)!.Status.ShouldBe(LimitStatus.Applied);
         }
@@ -228,6 +228,7 @@ public sealed class ContainedProcessIntegrationTests
     {
         NeedWindows();
         using var running = Process.Start(Child("sleep", "20"))!;
+        var id = running.Id; // ContainedProcess disposes the process it was given
         try
         {
             using var contained = ContainedProcess.Contain(running, new ProcessLimits { MemoryMaxBytes = 128L << 20, Background = true });
@@ -238,7 +239,7 @@ public sealed class ContainedProcessIntegrationTests
         }
         finally
         {
-            KillQuietly(running.Id);
+            KillQuietly(id);
         }
     }
 
