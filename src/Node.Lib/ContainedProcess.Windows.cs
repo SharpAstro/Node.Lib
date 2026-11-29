@@ -16,7 +16,7 @@ namespace Node.Lib.Processes;
 [SupportedOSPlatform("windows")]
 internal sealed partial class WindowsContainmentOs : IContainmentOs
 {
-    private const uint CreateSuspended = 0x00000004;
+    private const uint CreateSuspendedFlag = 0x00000004;
     private const uint CreateUnicodeEnvironment = 0x00000400;
     private const uint ExtendedStartupInfoPresent = 0x00080000;
     private const uint CreateNoWindowFlag = 0x08000000;
@@ -282,7 +282,7 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
     private static unsafe ProcessInformation CreateSuspended(string commandLine, string environmentBlock, string? workingDirectory, bool noWindow, StdioPipes pipes)
     {
         var startup = new StartupInfoEx { StartupInfo = { Size = sizeof(StartupInfoEx) } };
-        var flags = CreateSuspended | CreateUnicodeEnvironment | (noWindow ? CreateNoWindowFlag : 0);
+        var flags = CreateSuspendedFlag | CreateUnicodeEnvironment | (noWindow ? CreateNoWindowFlag : 0);
         var inherit = false;
         nint attributes = 0;
         var inheritable = pipes.ChildHandles();

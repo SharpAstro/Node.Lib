@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.Versioning;
 using Node.Lib.Processes;
 using Shouldly;
 using Xunit;
@@ -11,6 +12,7 @@ namespace Node.Lib.Tests;
 /// reading them back from the job and the process, never by measuring a busy child under load.
 /// </summary>
 [Trait("Category", "Integration")]
+[SupportedOSPlatform("windows")]
 public sealed class ContainedProcessIntegrationTests
 {
     private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(30);
