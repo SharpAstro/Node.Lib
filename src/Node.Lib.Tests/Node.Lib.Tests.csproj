@@ -24,6 +24,8 @@
   <ItemGroup>
     <ProjectReference Include="..\Node.Lib\Node.Lib.csproj" />
     <ProjectReference Include="..\Node.Lib.Hosting\Node.Lib.Hosting.csproj" />
+    <!-- A helper process the integration tests start; referenced so it is built and copied beside the tests. -->
+    <ProjectReference Include="..\Node.Lib.TestChild\Node.Lib.TestChild.csproj" />
   </ItemGroup>
 
 </Project>

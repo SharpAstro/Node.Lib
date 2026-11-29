@@ -412,8 +412,14 @@ public sealed class ContainedProcessTests
     }
 
     [Fact]
-    public void WithoutARealOsLayerYetStartSaysSo() =>
+    public void WithoutAUnixLayerYetStartSaysSo()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return; // Windows has its layer; the integration tests start real children there.
+        }
         Should.Throw<PlatformNotSupportedException>(() => ContainedProcess.Start(new ProcessStartInfo("work"), new ProcessLimits()));
+    }
 
     private sealed class FakeGroup : IDisposable
     {

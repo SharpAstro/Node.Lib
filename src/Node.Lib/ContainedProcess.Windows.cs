@@ -1,0 +1,790 @@
+using System.Collections;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+using Microsoft.Win32.SafeHandles;
+
+namespace Node.Lib.Processes;
+
+// The Windows half of ContainedProcess: a job object holds the limits, and the child is created suspended, put in the
+// job, given its priorities and only then resumed, so it never runs outside its limits. Every step that fails is said
+// in the report (the Win32 error), never skipped silently.
+
+/// <summary>The Windows OS layer behind <see cref="IContainmentOs"/>.</summary>
+[SupportedOSPlatform("windows")]
+internal sealed partial class WindowsContainmentOs : IContainmentOs
+{
+    private const uint CreateSuspended = 0x00000004;
+    private const uint CreateUnicodeEnvironment = 0x00000400;
+    private const uint ExtendedStartupInfoPresent = 0x00080000;
+    private const uint CreateNoWindowFlag = 0x08000000;
+    private const int StartfUseStdHandles = 0x00000100;
+    private const nint ProcThreadAttributeHandleList = 0x00020002;
+    private const uint BelowNormalPriorityClass = 0x00004000;
+    private const int StdInputHandle = -10;
+    private const int StdOutputHandle = -11;
+    private const int StdErrorHandle = -12;
+    private const uint HandleFlagInherit = 1;
+    private const uint DuplicateSameAccess = 2;
+    private const uint FileShareReadWrite = 3;
+    private const uint OpenExisting = 3;
+    private const uint GenericRead = 0x80000000;
+    private const uint GenericWrite = 0x40000000;
+
+    public ContainmentOsKind Kind => ContainmentOsKind.Windows;
+
+    public ContainmentCapabilities Probe()
+    {
+        // A job can almost always be created; whether the child can join (a parent's job may refuse a nested one) is only
+        // known at assignment, and is reported then. Rate control is Windows 8, EcoQoS Windows 10 1709 (build 16299).
+        var job = CreateJobObject(0, null);
+        var created = job != 0;
+        string? reason = null;
+        if (created)
+        {
+            CloseHandle(job);
+        }
+        else
+        {
+            reason = $"CreateJobObjectW failed: {new Win32Exception(Marshal.GetLastPInvokeError()).Message}";
+        }
+
+        var version = Environment.OSVersion.Version;
+        return new ContainmentCapabilities
+        {
+            Os = ContainmentOsKind.Windows,
+            ProcessorCount = Environment.ProcessorCount,
+            JobObject = created,
+            JobObjectReason = reason,
+            CpuRateControl = version >= new Version(6, 2),
+            EcoQos = version.Build >= 16299,
+        };
+    }
+
+    public ContainmentLaunch Launch(ProcessStartInfo start, ContainmentPlan plan)
+    {
+        RefuseUnsupported(start);
+        var (path, arguments) = plan.Wrap(start);
+        var commandLine = BuildCommandLine(start, path, arguments);
+        var block = DetachedProcess.EnvironmentBlock(EnvironmentChanges(start));
+
+        using var pipes = new StdioPipes(start);
+        var info = CreateSuspended(commandLine, block, string.IsNullOrEmpty(start.WorkingDirectory) ? null : start.WorkingDirectory, start.CreateNoWindow, pipes);
+        pipes.CloseChildEnds();
+
+        // Opened by id while the child is still suspended, and while this handle is held, so the id cannot be reused.
+        var process = Process.GetProcessById(info.ProcessId);
+        var failures = new Dictionary<ContainedLimit, string>();
+        WindowsJob? job = null;
+        try
+        {
+            job = Apply(info.Process, plan, failures);
+        }
+        finally
+        {
+            if (ResumeThread(info.Thread) == uint.MaxValue)
+            {
+                failures[ContainedLimit.DiesWithParent] = $"ResumeThread failed: {new Win32Exception(Marshal.GetLastPInvokeError()).Message}";
+            }
+            CloseHandle(info.Thread);
+            CloseHandle(info.Process);
+        }
+
+        return new ContainmentLaunch
+        {
+            Process = process,
+            Group = job,
+            Failures = failures,
+            StandardInput = pipes.TakeInput(),
+            StandardOutput = pipes.TakeOutput(),
+            StandardError = pipes.TakeError(),
+        };
+    }
+
+    public ContainmentLaunch Adopt(Process process, ContainmentPlan plan)
+    {
+        var failures = new Dictionary<ContainedLimit, string>();
+        var job = Apply(process.SafeHandle.DangerousGetHandle(), plan, failures);
+        return new ContainmentLaunch { Process = process, Group = job, Failures = failures };
+    }
+
+    public void Release(IDisposable? group)
+    {
+        if (group is WindowsJob job)
+        {
+            job.ClearKillOnClose();
+        }
+    }
+
+    /// <summary>Applies the plan's steps to a process (suspended or running) and returns the job that holds it, if any.</summary>
+    private static WindowsJob? Apply(nint process, ContainmentPlan plan, Dictionary<ContainedLimit, string> failures)
+    {
+        static string Why(string call) => $"{call} failed: {new Win32Exception(Marshal.GetLastPInvokeError()).Message}";
+        void Fail(ContainedLimit limit, string reason) => failures.TryAdd(limit, reason);
+
+        WindowsJob? job = null;
+        var jobLimits = plan.Steps.Where(s => s.Kind is ContainmentStepKind.KillOnClose or ContainmentStepKind.CpuHardCap or ContainmentStepKind.CpuWeight
+            or ContainmentStepKind.JobMemoryLimit or ContainmentStepKind.PriorityBelowNormal).ToList();
+
+        if (plan.Steps.Any(s => s.Kind == ContainmentStepKind.CreateJob))
+        {
+            job = WindowsJob.Create(out var createError);
+            if (job is null)
+            {
+                foreach (var step in jobLimits)
+                {
+                    Fail(LimitOf(step.Kind), createError!);
+                }
+                jobLimits.Clear();
+            }
+            else
+            {
+                // The job's limits first, so the child is bound before it joins.
+                var extended = jobLimits.Where(s => s.Kind is ContainmentStepKind.KillOnClose or ContainmentStepKind.JobMemoryLimit or ContainmentStepKind.PriorityBelowNormal).ToList();
+                if (extended.Count > 0 && !job.SetLimits(
+                        killOnClose: extended.Any(s => s.Kind == ContainmentStepKind.KillOnClose),
+                        memoryBytes: extended.FirstOrDefault(s => s.Kind == ContainmentStepKind.JobMemoryLimit)?.Value,
+                        belowNormalPriority: extended.Any(s => s.Kind == ContainmentStepKind.PriorityBelowNormal),
+                        out var limitError))
+                {
+                    foreach (var step in extended)
+                    {
+                        Fail(LimitOf(step.Kind), limitError);
+                    }
+                }
+
+                foreach (var step in jobLimits.Where(s => s.Kind is ContainmentStepKind.CpuHardCap or ContainmentStepKind.CpuWeight))
+                {
+                    if (!job.SetCpuRate(step.Kind == ContainmentStepKind.CpuHardCap, (uint)step.Value, out var rateError))
+                    {
+                        Fail(LimitOf(step.Kind), rateError);
+                    }
+                }
+
+                if (!AssignProcessToJobObject(job.Handle, process))
+                {
+                    // A parent's job that refuses a nested one: every job limit is reported, none thrown.
+                    var reason = Why("AssignProcessToJobObject") + " (a job this process already belongs to may forbid a nested one)";
+                    foreach (var step in jobLimits)
+                    {
+                        Fail(LimitOf(step.Kind), reason);
+                    }
+                }
+            }
+        }
+
+        foreach (var step in plan.Steps)
+        {
+            switch (step.Kind)
+            {
+                case ContainmentStepKind.PriorityBelowNormal:
+                    if (!SetPriorityClass(process, BelowNormalPriorityClass))
+                    {
+                        Fail(ContainedLimit.Background, Why("SetPriorityClass"));
+                    }
+                    break;
+                case ContainmentStepKind.MemoryPriorityLow:
+                    var memory = new MemoryPriorityInformation { MemoryPriority = MemoryPriorityLow };
+                    if (!SetProcessInformation(process, ProcessMemoryPriority, ref memory, sizeof(uint)))
+                    {
+                        Fail(ContainedLimit.Background, Why("SetProcessInformation(ProcessMemoryPriority)"));
+                    }
+                    break;
+                case ContainmentStepKind.EcoQos:
+                    var state = new PowerThrottlingState { Version = 1, ControlMask = ExecutionSpeed, StateMask = ExecutionSpeed };
+                    if (!SetProcessInformation(process, ProcessPowerThrottling, ref state, 12))
+                    {
+                        Fail(ContainedLimit.EfficiencyCores, Why("SetProcessInformation(ProcessPowerThrottling)"));
+                    }
+                    break;
+            }
+        }
+
+        return job;
+    }
+
+    private static ContainedLimit LimitOf(ContainmentStepKind kind) => kind switch
+    {
+        ContainmentStepKind.KillOnClose => ContainedLimit.DiesWithParent,
+        ContainmentStepKind.CpuHardCap => ContainedLimit.CpuCap,
+        ContainmentStepKind.CpuWeight => ContainedLimit.CpuWeight,
+        ContainmentStepKind.JobMemoryLimit => ContainedLimit.MemoryMax,
+        ContainmentStepKind.PriorityBelowNormal or ContainmentStepKind.MemoryPriorityLow => ContainedLimit.Background,
+        _ => ContainedLimit.EfficiencyCores,
+    };
+
+    private static void RefuseUnsupported(ProcessStartInfo start)
+    {
+        if (start.UseShellExecute)
+        {
+            throw new ArgumentException("A contained start does not honour UseShellExecute: it starts the file itself, with CreateProcess.", nameof(start));
+        }
+        if (!string.IsNullOrEmpty(start.UserName))
+        {
+            throw new ArgumentException("A contained start does not honour UserName: it starts the child as the current user.", nameof(start));
+        }
+        if (start.Password is not null || !string.IsNullOrEmpty(start.PasswordInClearText))
+        {
+            throw new ArgumentException("A contained start does not honour Password: it starts the child as the current user.", nameof(start));
+        }
+        if (!string.IsNullOrEmpty(start.Domain))
+        {
+            throw new ArgumentException("A contained start does not honour Domain: it starts the child as the current user.", nameof(start));
+        }
+        if (start.LoadUserProfile)
+        {
+            throw new ArgumentException("A contained start does not honour LoadUserProfile: it starts the child as the current user.", nameof(start));
+        }
+        if (!string.IsNullOrEmpty(start.Verb))
+        {
+            throw new ArgumentException("A contained start does not honour Verb: it starts the file itself, with CreateProcess.", nameof(start));
+        }
+        if (string.IsNullOrEmpty(start.FileName))
+        {
+            throw new ArgumentException("A contained start needs a FileName.", nameof(start));
+        }
+    }
+
+    private static string BuildCommandLine(ProcessStartInfo start, string path, IReadOnlyList<string> arguments)
+    {
+        if (string.IsNullOrEmpty(start.Arguments))
+        {
+            return DetachedProcess.CommandLine(path, arguments);
+        }
+        if (arguments.Count > 0)
+        {
+            throw new ArgumentException("A contained start takes its arguments in ArgumentList or in Arguments, not both.", nameof(start));
+        }
+        return DetachedProcess.CommandLine(path, []) + " " + start.Arguments;
+    }
+
+    /// <summary>The differences between this process's environment and the start's, as <c>EnvironmentBlock</c> takes them (a removed variable is null).</summary>
+    private static Dictionary<string, string?> EnvironmentChanges(ProcessStartInfo start)
+    {
+        var wanted = start.Environment;
+        var changes = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        foreach (DictionaryEntry entry in Environment.GetEnvironmentVariables())
+        {
+            if (entry.Key is string name && !wanted.ContainsKey(name))
+            {
+                changes[name] = null;
+            }
+        }
+        foreach (var (name, value) in wanted)
+        {
+            changes[name] = value;
+        }
+        return changes;
+    }
+
+    private static unsafe ProcessInformation CreateSuspended(string commandLine, string environmentBlock, string? workingDirectory, bool noWindow, StdioPipes pipes)
+    {
+        var startup = new StartupInfoEx { StartupInfo = { Size = sizeof(StartupInfoEx) } };
+        var flags = CreateSuspended | CreateUnicodeEnvironment | (noWindow ? CreateNoWindowFlag : 0);
+        var inherit = false;
+        nint attributes = 0;
+        var inheritable = pipes.ChildHandles();
+        var list = stackalloc nint[3];
+
+        try
+        {
+            if (inheritable.Length > 0)
+            {
+                for (var i = 0; i < inheritable.Length; i++)
+                {
+                    list[i] = inheritable[i];
+                }
+                nuint size = 0;
+                InitializeProcThreadAttributeList(0, 1, 0, ref size);
+                attributes = (nint)NativeMemory.Alloc(size);
+                if (!InitializeProcThreadAttributeList(attributes, 1, 0, ref size)
+                    || !UpdateProcThreadAttribute(attributes, 0, ProcThreadAttributeHandleList, (nint)list, (nuint)(inheritable.Length * sizeof(nint)), 0, 0))
+                {
+                    throw new Win32Exception(Marshal.GetLastPInvokeError(), "Could not prepare the child's inherited handles");
+                }
+                startup.AttributeList = attributes;
+                startup.StartupInfo.Flags = StartfUseStdHandles;
+                startup.StartupInfo.StdInput = pipes.ChildInput;
+                startup.StartupInfo.StdOutput = pipes.ChildOutput;
+                startup.StartupInfo.StdError = pipes.ChildError;
+                flags |= ExtendedStartupInfoPresent;
+                inherit = true;
+            }
+
+            var line = (commandLine + '\0').ToCharArray();
+            fixed (char* linePointer = line)
+            fixed (char* environmentPointer = environmentBlock)
+            {
+                if (!CreateProcess(null, linePointer, 0, 0, inherit, flags, environmentPointer, workingDirectory, ref startup, out var info))
+                {
+                    throw new Win32Exception(Marshal.GetLastPInvokeError(), $"Could not start {commandLine}");
+                }
+                return info;
+            }
+        }
+        finally
+        {
+            if (attributes != 0)
+            {
+                DeleteProcThreadAttributeList(attributes);
+                NativeMemory.Free((void*)attributes);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The anonymous pipes of the redirected streams, and stand-ins for the others. Only the child's ends are
+    /// inheritable, and only these go in the handle list.
+    /// </summary>
+    private sealed class StdioPipes : IDisposable
+    {
+        private readonly List<nint> _childEnds = [];
+        private nint _parentInput, _parentOutput, _parentError;
+
+        public StdioPipes(ProcessStartInfo start)
+        {
+            if (!start.RedirectStandardInput && !start.RedirectStandardOutput && !start.RedirectStandardError)
+            {
+                return;
+            }
+
+            try
+            {
+                // A stream that is not redirected is the parent's own (duplicated inheritable), or NUL when it has none.
+                if (start.RedirectStandardInput)
+                {
+                    Pipe(out ChildInput, out _parentInput, childReads: true);
+                }
+                else
+                {
+                    ChildInput = Stand(StdInputHandle, read: true);
+                }
+                if (start.RedirectStandardOutput)
+                {
+                    Pipe(out ChildOutput, out _parentOutput, childReads: false);
+                }
+                else
+                {
+                    ChildOutput = Stand(StdOutputHandle, read: false);
+                }
+                if (start.RedirectStandardError)
+                {
+                    Pipe(out ChildError, out _parentError, childReads: false);
+                }
+                else
+                {
+                    ChildError = Stand(StdErrorHandle, read: false);
+                }
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        public nint ChildInput;
+        public nint ChildOutput;
+        public nint ChildError;
+
+        public nint[] ChildHandles() => [.. _childEnds.Distinct()];
+
+        private unsafe void Pipe(out nint child, out nint parent, bool childReads)
+        {
+            var security = new SecurityAttributes { Length = sizeof(SecurityAttributes), InheritHandle = 1 };
+            if (!CreatePipe(out var read, out var write, ref security, 0))
+            {
+                throw new Win32Exception(Marshal.GetLastPInvokeError(), "Could not create a pipe for the child's standard stream");
+            }
+            child = childReads ? read : write;
+            parent = childReads ? write : read;
+            SetHandleInformation(parent, HandleFlagInherit, 0);
+            _childEnds.Add(child);
+        }
+
+        private unsafe nint Stand(int which, bool read)
+        {
+            var own = GetStdHandle(which);
+            if (own != 0 && own != -1)
+            {
+                if (DuplicateHandle(GetCurrentProcess(), own, GetCurrentProcess(), out var copy, 0, true, DuplicateSameAccess))
+                {
+                    _childEnds.Add(copy);
+                    return copy;
+                }
+            }
+
+            var security = new SecurityAttributes { Length = sizeof(SecurityAttributes), InheritHandle = 1 };
+            var nul = CreateFile("NUL", read ? GenericRead : GenericWrite, FileShareReadWrite, ref security, OpenExisting, 0, 0);
+            if (nul == -1)
+            {
+                throw new Win32Exception(Marshal.GetLastPInvokeError(), "Could not open NUL for the child's standard stream");
+            }
+            _childEnds.Add(nul);
+            return nul;
+        }
+
+        public void CloseChildEnds()
+        {
+            foreach (var handle in _childEnds)
+            {
+                CloseHandle(handle);
+            }
+            _childEnds.Clear();
+        }
+
+        public Stream? TakeInput() => Take(ref _parentInput, PipeDirection.Out);
+        public Stream? TakeOutput() => Take(ref _parentOutput, PipeDirection.In);
+        public Stream? TakeError() => Take(ref _parentError, PipeDirection.In);
+
+        private static AnonymousPipeClientStream? Take(ref nint handle, PipeDirection direction)
+        {
+            if (handle == 0)
+            {
+                return null;
+            }
+            var stream = new AnonymousPipeClientStream(direction, new SafePipeHandle(handle, ownsHandle: true));
+            handle = 0;
+            return stream;
+        }
+
+        /// <summary>Closes whatever was not handed over (a start that failed).</summary>
+        public void Dispose()
+        {
+            CloseChildEnds();
+            foreach (var handle in new[] { _parentInput, _parentOutput, _parentError })
+            {
+                if (handle != 0)
+                {
+                    CloseHandle(handle);
+                }
+            }
+            _parentInput = _parentOutput = _parentError = 0;
+        }
+    }
+
+    private const uint MemoryPriorityLow = 2;
+    private const int ProcessMemoryPriority = 0;
+    private const int ProcessPowerThrottling = 4;
+    private const uint ExecutionSpeed = 1;
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct MemoryPriorityInformation
+    {
+        public uint MemoryPriority;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct PowerThrottlingState
+    {
+        public uint Version;
+        public uint ControlMask;
+        public uint StateMask;
+    }
+
+    /// <summary>The process's EcoQoS state (its execution-speed throttling), read back.</summary>
+    internal static bool IsEcoQosOn(nint process) =>
+        GetProcessInformation(process, ProcessPowerThrottling, out PowerThrottlingState state, 12)
+        && (state.ControlMask & ExecutionSpeed) != 0 && (state.StateMask & ExecutionSpeed) != 0;
+
+    /// <summary>The process's memory priority, read back; null when the call fails.</summary>
+    internal static uint? ReadMemoryPriority(nint process) =>
+        GetProcessInformation(process, ProcessMemoryPriority, out MemoryPriorityInformation memory, sizeof(uint)) ? memory.MemoryPriority : null;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SecurityAttributes
+    {
+        public int Length;
+        public nint SecurityDescriptor;
+        public int InheritHandle;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct StartupInfoNative
+    {
+        public int Size;
+        public nint Reserved;
+        public nint Desktop;
+        public nint Title;
+        public int X;
+        public int Y;
+        public int XSize;
+        public int YSize;
+        public int XCountChars;
+        public int YCountChars;
+        public int FillAttribute;
+        public int Flags;
+        public short ShowWindow;
+        public short Reserved2Size;
+        public nint Reserved2;
+        public nint StdInput;
+        public nint StdOutput;
+        public nint StdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct StartupInfoEx
+    {
+        public StartupInfoNative StartupInfo;
+        public nint AttributeList;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessInformation
+    {
+        public nint Process;
+        public nint Thread;
+        public int ProcessId;
+        public int ThreadId;
+    }
+
+    [LibraryImport("kernel32.dll", EntryPoint = "CreateProcessW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static unsafe partial bool CreateProcess(string? applicationName, char* commandLine, nint processAttributes, nint threadAttributes,
+        [MarshalAs(UnmanagedType.Bool)] bool inheritHandles, uint creationFlags, char* environment, string? currentDirectory,
+        ref StartupInfoEx startupInfo, out ProcessInformation processInformation);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "CreateJobObjectW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    internal static partial nint CreateJobObject(nint attributes, string? name);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool AssignProcessToJobObject(nint job, nint process);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    internal static partial uint ResumeThread(nint thread);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool CloseHandle(nint handle);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetPriorityClass(nint process, uint priorityClass);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetProcessInformation(nint process, int informationClass, ref MemoryPriorityInformation information, int size);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetProcessInformation(nint process, int informationClass, ref PowerThrottlingState information, int size);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetProcessInformation(nint process, int informationClass, out MemoryPriorityInformation information, int size);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetProcessInformation(nint process, int informationClass, out PowerThrottlingState information, int size);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool CreatePipe(out nint read, out nint write, ref SecurityAttributes attributes, int size);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetHandleInformation(nint handle, uint mask, uint flags);
+
+    [LibraryImport("kernel32.dll")]
+    private static partial nint GetStdHandle(int which);
+
+    [LibraryImport("kernel32.dll")]
+    private static partial nint GetCurrentProcess();
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool DuplicateHandle(nint sourceProcess, nint source, nint targetProcess, out nint target, uint access,
+        [MarshalAs(UnmanagedType.Bool)] bool inherit, uint options);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial nint CreateFile(string name, uint access, uint share, ref SecurityAttributes attributes, uint disposition, uint flags, nint template);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool InitializeProcThreadAttributeList(nint list, int count, int flags, ref nuint size);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool UpdateProcThreadAttribute(nint list, uint flags, nint attribute, nint value, nuint size, nint previous, nint returnSize);
+
+    [LibraryImport("kernel32.dll")]
+    private static partial void DeleteProcThreadAttributeList(nint list);
+}
+
+/// <summary>The job object a contained child lives in. Disposing closes the handle, which kills the tree while kill-on-close stands.</summary>
+[SupportedOSPlatform("windows")]
+internal sealed partial class WindowsJob : IDisposable
+{
+    private const uint LimitProcessMemory = 0x00000100;
+    private const uint LimitJobMemory = 0x00000200;
+    private const uint LimitPriorityClass = 0x00000020;
+    private const uint LimitKillOnJobClose = 0x00002000;
+    private const int ExtendedLimitInformation = 9;
+    private const int CpuRateControlInformation = 15;
+    private const uint CpuRateEnable = 1;
+    private const uint CpuRateWeightBased = 2;
+    private const uint CpuRateHardCap = 4;
+    private const uint BelowNormal = 0x00004000;
+
+    private nint _handle;
+    private ExtendedLimits _limits;
+
+    private WindowsJob(nint handle) => _handle = handle;
+
+    public nint Handle => _handle;
+
+    public static WindowsJob? Create(out string? error)
+    {
+        var handle = WindowsContainmentOs.CreateJobObject(0, null);
+        if (handle == 0)
+        {
+            error = $"CreateJobObjectW failed: {new Win32Exception(Marshal.GetLastPInvokeError()).Message}";
+            return null;
+        }
+        error = null;
+        return new WindowsJob(handle);
+    }
+
+    public bool SetLimits(bool killOnClose, long? memoryBytes, bool belowNormalPriority, out string error)
+    {
+        var limits = new ExtendedLimits();
+        if (killOnClose)
+        {
+            limits.Basic.LimitFlags |= LimitKillOnJobClose;
+        }
+        if (memoryBytes is { } bytes)
+        {
+            // A per-process ceiling as well as the job's, so a single allocation past it fails in the child itself.
+            limits.Basic.LimitFlags |= LimitJobMemory | LimitProcessMemory;
+            limits.JobMemoryLimit = (nuint)bytes;
+            limits.ProcessMemoryLimit = (nuint)bytes;
+        }
+        if (belowNormalPriority)
+        {
+            limits.Basic.LimitFlags |= LimitPriorityClass;
+            limits.Basic.PriorityClass = BelowNormal;
+        }
+        return Set(limits, out error);
+    }
+
+    private bool Set(ExtendedLimits limits, out string error)
+    {
+        if (!SetInformationJobObject(_handle, ExtendedLimitInformation, ref limits, Marshal.SizeOf<ExtendedLimits>()))
+        {
+            error = $"SetInformationJobObject(extended limits) failed: {new Win32Exception(Marshal.GetLastPInvokeError()).Message}";
+            return false;
+        }
+        _limits = limits;
+        error = "";
+        return true;
+    }
+
+    /// <param name="hardCap">A hard cap of <paramref name="value"/> hundredths of a percent, or a weight of 1 to 9.</param>
+    public bool SetCpuRate(bool hardCap, uint value, out string error)
+    {
+        var rate = hardCap
+            ? new CpuRate { ControlFlags = CpuRateEnable | CpuRateHardCap, Value = Math.Clamp(value, 1, 10000) }
+            : new CpuRate { ControlFlags = CpuRateEnable | CpuRateWeightBased, Value = value };
+        if (!SetInformationJobObject(_handle, CpuRateControlInformation, ref rate, Marshal.SizeOf<CpuRate>()))
+        {
+            error = $"SetInformationJobObject(CPU rate control) failed: {new Win32Exception(Marshal.GetLastPInvokeError()).Message}";
+            return false;
+        }
+        error = "";
+        return true;
+    }
+
+    /// <summary>Clears kill-on-close and keeps every other limit.</summary>
+    public void ClearKillOnClose()
+    {
+        if (_handle == 0)
+        {
+            return;
+        }
+        var limits = _limits;
+        limits.Basic.LimitFlags &= ~LimitKillOnJobClose;
+        Set(limits, out _);
+    }
+
+    /// <summary>The limit flags and memory ceilings, read back from the job.</summary>
+    public (uint Flags, ulong JobMemory, ulong ProcessMemory, uint PriorityClass) QueryLimits()
+    {
+        QueryInformationJobObject(_handle, ExtendedLimitInformation, out ExtendedLimits limits, Marshal.SizeOf<ExtendedLimits>(), out _);
+        return (limits.Basic.LimitFlags, limits.JobMemoryLimit, limits.ProcessMemoryLimit, limits.Basic.PriorityClass);
+    }
+
+    public bool KillsOnClose => (QueryLimits().Flags & LimitKillOnJobClose) != 0;
+
+    /// <summary>The CPU rate control, read back: its flags (enable, weight, hard cap) and value.</summary>
+    public (uint Flags, uint Value) QueryCpuRate()
+    {
+        QueryInformationJobObject(_handle, CpuRateControlInformation, out CpuRate rate, Marshal.SizeOf<CpuRate>(), out _);
+        return (rate.ControlFlags, rate.Value);
+    }
+
+    public void Dispose()
+    {
+        var handle = Interlocked.Exchange(ref _handle, 0);
+        if (handle != 0)
+        {
+            WindowsContainmentOs.CloseHandle(handle);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BasicLimits
+    {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public nuint MinimumWorkingSetSize;
+        public nuint MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public nuint Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IoCounters
+    {
+        public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount, ReadTransferCount, WriteTransferCount, OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ExtendedLimits
+    {
+        public BasicLimits Basic;
+        public IoCounters Io;
+        public nuint ProcessMemoryLimit;
+        public nuint JobMemoryLimit;
+        public nuint PeakProcessMemoryUsed;
+        public nuint PeakJobMemoryUsed;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CpuRate
+    {
+        public uint ControlFlags;
+        public uint Value;
+    }
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetInformationJobObject(nint job, int informationClass, ref ExtendedLimits information, int size);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetInformationJobObject(nint job, int informationClass, ref CpuRate information, int size);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool QueryInformationJobObject(nint job, int informationClass, out ExtendedLimits information, int size, out int returned);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool QueryInformationJobObject(nint job, int informationClass, out CpuRate information, int size, out int returned);
+}
