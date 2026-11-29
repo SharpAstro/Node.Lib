@@ -483,17 +483,14 @@ public sealed class ContainedProcessTests
 
         UnixProbe.Detect(new FakeTools(), ContainmentOsKind.Linux, 1).UserControllers.ShouldBeNull("nothing readable: unknown, not empty");
 
-        var v2NoUserFile = new FakeTools { Texts = { ["/proc/self/status"] = "Uid:	1000	1000	1000	1000
-", ["/sys/fs/cgroup/cgroup.controllers"] = "cpu memory
-" } };
+        var v2NoUserFile = new FakeTools { Texts = { ["/proc/self/status"] = "Uid:\t1000\t1000\t1000\t1000\n", ["/sys/fs/cgroup/cgroup.controllers"] = "cpu memory\n" } };
         UnixProbe.Detect(v2NoUserFile, ContainmentOsKind.Linux, 1).UserControllers.ShouldBeNull("a v2 host whose user file cannot be read: unknown");
     }
 
     [Fact]
     public void ACgroupV1HostDelegatesNothingSoItsCapsAreNotReportedApplied()
     {
-        var v1 = new FakeTools { Texts = { ["/proc/self/status"] = "Uid:	1000	1000	1000	1000
-" } };
+        var v1 = new FakeTools { Texts = { ["/proc/self/status"] = "Uid:\t1000\t1000\t1000\t1000\n" } };
         var caps = UnixProbe.Detect(v1, ContainmentOsKind.Linux, 1);
 
         caps.UserControllers.ShouldNotBeNull().ShouldBeEmpty();
