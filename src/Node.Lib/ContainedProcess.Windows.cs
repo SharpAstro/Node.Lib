@@ -314,6 +314,10 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
         return changes;
     }
 
+    // The child ends are inheritable only from the last step before CreateProcess, so the window in which a Process.Start
+    // on another thread can pick them up is the CreateProcess call alone, not the whole pipe setup. It is shortened, not
+    // closed: a concurrent Process.Start can still inherit during that call, and the BCL's s_createProcessLock is
+    // private, so there is no way to take it. The next leg bounds the effect on a reader.
     private static unsafe ProcessInformation CreateSuspended(string commandLine, string environmentBlock, string? workingDirectory, bool noWindow, StdioPipes pipes)
     {
         var startup = new StartupInfoEx { StartupInfo = { Size = sizeof(StartupInfoEx) } };
@@ -330,6 +334,13 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
                 for (var i = 0; i < inheritable.Length; i++)
                 {
                     list[i] = inheritable[i];
+                }
+                foreach (var handle in inheritable)
+                {
+                    if (!SetHandleInformation(handle, HandleFlagInherit, HandleFlagInherit))
+                    {
+                        throw new Win32Exception(Marshal.GetLastPInvokeError(), "SetHandleInformation could not make a child end inheritable");
+                    }
                 }
                 nuint size = 0;
                 InitializeProcThreadAttributeList(0, 1, 0, ref size);
@@ -370,10 +381,12 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
     }
 
     /// <summary>
-    /// The anonymous pipes of the redirected streams, and stand-ins for the others. Only the child's ends are
-    /// inheritable, and only these go in the handle list.
+    /// The anonymous pipes of the redirected streams, and stand-ins for the others. Every end is created
+    /// non-inheritable; only the child's ends go in the handle list, and <see cref="CreateSuspended"/> makes just those
+    /// inheritable right before CreateProcess. That shortens the window in which a concurrent Process.Start could
+    /// inherit them to the CreateProcess call; it does not close it, since the BCL's process-creation lock is private.
     /// </summary>
-    private sealed class StdioPipes : IDisposable
+    internal sealed class StdioPipes : IDisposable
     {
         private readonly List<nint> _childEnds = [];
         private nint _parentInput, _parentOutput, _parentError;
@@ -387,7 +400,7 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
 
             try
             {
-                // A stream that is not redirected is the parent's own (duplicated inheritable), or NUL when it has none.
+                // A stream that is not redirected is the parent's own (duplicated, non-inheritable until the launch), or NUL when it has none.
                 if (start.RedirectStandardInput)
                 {
                     Pipe(out ChildInput, out _parentInput, childReads: true);
@@ -424,18 +437,23 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
         public nint ChildOutput;
         public nint ChildError;
 
+        /// <summary>Whether the handle is inheritable now; false when it cannot be read.</summary>
+        internal static bool IsInheritable(nint handle) => GetHandleInformation(handle, out var flags) && (flags & HandleFlagInherit) != 0;
+
+        /// <summary>The parent's ends of the redirected streams (0 when not redirected), for a test to inspect.</summary>
+        internal nint[] ParentHandles() => [.. new[] { _parentInput, _parentOutput, _parentError }.Where(h => h != 0)];
+
         public nint[] ChildHandles() => [.. _childEnds.Distinct()];
 
         private unsafe void Pipe(out nint child, out nint parent, bool childReads)
         {
-            var security = new SecurityAttributes { Length = sizeof(SecurityAttributes), InheritHandle = 1 };
+            var security = new SecurityAttributes { Length = sizeof(SecurityAttributes), InheritHandle = 0 };
             if (!CreatePipe(out var read, out var write, ref security, 0))
             {
                 throw new Win32Exception(Marshal.GetLastPInvokeError(), "Could not create a pipe for the child's standard stream");
             }
             child = childReads ? read : write;
             parent = childReads ? write : read;
-            SetHandleInformation(parent, HandleFlagInherit, 0);
             _childEnds.Add(child);
         }
 
@@ -444,14 +462,14 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
             var own = GetStdHandle(which);
             if (own != 0 && own != -1)
             {
-                if (DuplicateHandle(GetCurrentProcess(), own, GetCurrentProcess(), out var copy, 0, true, DuplicateSameAccess))
+                if (DuplicateHandle(GetCurrentProcess(), own, GetCurrentProcess(), out var copy, 0, false, DuplicateSameAccess))
                 {
                     _childEnds.Add(copy);
                     return copy;
                 }
             }
 
-            var security = new SecurityAttributes { Length = sizeof(SecurityAttributes), InheritHandle = 1 };
+            var security = new SecurityAttributes { Length = sizeof(SecurityAttributes), InheritHandle = 0 };
             var nul = CreateFile("NUL", read ? GenericRead : GenericWrite, FileShareReadWrite, ref security, OpenExisting, 0, 0);
             if (nul == -1)
             {
@@ -636,6 +654,10 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool SetHandleInformation(nint handle, uint mask, uint flags);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetHandleInformation(nint handle, out uint flags);
 
     [LibraryImport("kernel32.dll")]
     private static partial nint GetStdHandle(int which);
