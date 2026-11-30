@@ -603,9 +603,41 @@ public sealed class ContainedProcessIntegrationTests
 
             using var error = new StreamReader(contained.StandardError!);
             var read = error.ReadToEndAsync(TestContext.Current.CancellationToken);
-            var finished = await Task.WhenAny(read, Task.Delay(TimeSpan.FromSeconds(15), TestContext.Current.CancellationToken));
-            finished.ShouldBe(read, "the read must end a grace period after the child exits, far below the holder's 20 s life");
-            (await read).ShouldBe("");
+            (await read.WaitAsync(TimeSpan.FromSeconds(15), TestContext.Current.CancellationToken)).ShouldBe("", "the read must end a grace period after the child exits, far below the holder's 20 s life");
+            holder.HasExited.ShouldBeFalse("the holder was still holding the write end when the read ended");
+        }
+        finally
+        {
+            if (holder is not null)
+            {
+                KillQuietly(holder);
+                holder.Dispose();
+            }
+            KillQuietly(contained.Process);
+        }
+    }
+
+    [Fact]
+    public async Task StandardErrorReadToEndEndsAfterTheChildExitsEvenWhenAnotherProcessHoldsTheWriteEnd()
+    {
+        NeedWindows();
+        // "hold" starts a plain grandchild that inherits the child's stdio (so holds the stderr write end for its 20 s life),
+        // then sleeps. Killing the child leaves the grandchild holding the pipe: without the grace, ReadToEnd waits 20 s.
+        var start = Child("hold", "20");
+        start.RedirectStandardOutput = true;
+        start.RedirectStandardError = true;
+        using var contained = ContainedProcess.Start(start, new ProcessLimits { DiesWithParent = false });
+        Process? holder = null;
+        try
+        {
+            using var output = new StreamReader(contained.StandardOutput!);
+            var holderId = int.Parse((await output.ReadLineAsync(TestContext.Current.CancellationToken))!);
+            holder = Process.GetProcessById(holderId);
+            contained.Process.Kill();
+
+            using var error = new StreamReader(contained.StandardError!);
+            var read = Task.Run(() => error.ReadToEnd(), TestContext.Current.CancellationToken);
+            (await read.WaitAsync(TimeSpan.FromSeconds(15), TestContext.Current.CancellationToken)).ShouldBe("", "the synchronous read must end a grace period after the child exits, far below the holder's 20 s life");
             holder.HasExited.ShouldBeFalse("the holder was still holding the write end when the read ended");
         }
         finally

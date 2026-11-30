@@ -19,6 +19,10 @@ env:
   # A Linux cap whose cgroup controller (cpu, memory) is not delegated to the user's systemd manager is reported not
   # available, not applied. On Linux MemoryMaxBytes also caps the child's swap at 0: it cannot use swap at all.
   # Behaviour change: none for existing APIs.
+  # Windows: the child's stdio pipe ends are inheritable only during the CreateProcess call, and ContainedProcess.StandardOutput
+  # and StandardError end 2 s after the child exits even when another process holds the write end (a ReadToEnd after a kill
+  # no longer waits for that process). Behaviour change, no API change: a grandchild that outlives the contained child and is
+  # quiet for 2 s is no longer read from. Unix is unchanged (its reads end when the last writer closes).
   VERSION_REV: ${{ github.run_attempt }}
   VERSION_HASH: +${{ github.sha }}
   BUILD_CONF: Release

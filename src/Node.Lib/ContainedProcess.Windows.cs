@@ -337,7 +337,7 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
     // The child ends are inheritable only from the last step before CreateProcess, so the window in which a Process.Start
     // on another thread can pick them up is the CreateProcess call alone, not the whole pipe setup. It is shortened, not
     // closed: a concurrent Process.Start can still inherit during that call, and the BCL's s_createProcessLock is
-    // private, so there is no way to take it. The next leg bounds the effect on a reader.
+    // private, so there is no way to take it. EndingReadStream and StreamEndDecision bound the effect on a reader: the stream ends a grace period after the child exits.
     private static unsafe ProcessInformation CreateSuspended(string commandLine, string environmentBlock, string? workingDirectory, bool noWindow, StdioPipes pipes)
     {
         var startup = new StartupInfoEx { StartupInfo = { Size = sizeof(StartupInfoEx) } };
@@ -355,13 +355,6 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
                 {
                     list[i] = inheritable[i];
                 }
-                foreach (var handle in inheritable)
-                {
-                    if (!SetHandleInformation(handle, HandleFlagInherit, HandleFlagInherit))
-                    {
-                        throw new Win32Exception(Marshal.GetLastPInvokeError(), "SetHandleInformation could not make a child end inheritable");
-                    }
-                }
                 nuint size = 0;
                 InitializeProcThreadAttributeList(0, 1, 0, ref size);
                 attributes = (nint)NativeMemory.Alloc(size);
@@ -377,6 +370,15 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
                 startup.StartupInfo.StdError = pipes.ChildError;
                 flags |= ExtendedStartupInfoPresent;
                 inherit = true;
+            }
+
+            // Last step before CreateProcess: the ends are inheritable for the CreateProcess call alone.
+            foreach (var handle in inheritable)
+            {
+                if (!SetHandleInformation(handle, HandleFlagInherit, HandleFlagInherit))
+                {
+                    throw new Win32Exception(Marshal.GetLastPInvokeError(), "SetHandleInformation could not make a child end inheritable");
+                }
             }
 
             var line = (commandLine + '\0').ToCharArray();

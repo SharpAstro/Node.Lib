@@ -23,6 +23,11 @@ public sealed class ContainedStreamTests
         public void Cancel()
         {
             Cancels++;
+            if (IgnoreCancels > 0)
+            {
+                IgnoreCancels--;
+                return;
+            }
             _next.TrySetException(new IOException("The I/O operation has been aborted"));
         }
 
@@ -38,8 +43,23 @@ public sealed class ContainedStreamTests
             return data.Length;
         }
 
-        public override int Read(Span<byte> buffer) => throw new NotSupportedException();
-        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        /// <summary>Cancels that find no read yet are ignored (a CancelIoEx finds no I/O): the read has not started.</summary>
+        public int IgnoreCancels;
+
+        public override int Read(Span<byte> buffer)
+        {
+            // A blocking read: an event wait (never a spin) until data is given or a cancel fails it.
+            var current = _next;
+            var data = current.Task.GetAwaiter().GetResult();
+            if (ReferenceEquals(_next, current))
+            {
+                _next = New();
+            }
+            data.CopyTo(buffer);
+            return data.Length;
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
         public override bool CanRead => true;
         public override bool CanSeek => false;
         public override bool CanWrite => false;
@@ -149,5 +169,66 @@ public sealed class ContainedStreamTests
         await watch.WaitAsync(TestContext.Current.CancellationToken); // the exit is noted when this task ends
         rig.Time.Advance(Grace);
         (await read).ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task ABlockedSynchronousReadIsCancelledAfterTheExitAndTheGraceAndReturnsZero()
+    {
+        var rig = MakeRig();
+        var read = Task.Run(() => rig.Stream.Read(new byte[16], 0, 16), TestContext.Current.CancellationToken);
+        rig.Decision.NoteExited();
+        // The pool thread may not have reached the pipe yet: each advance either arms the grace or repeats the cancel.
+        // Each wait is an event wait with a short deadline, never a spin.
+        for (var i = 0; i < 100 && !read.IsCompleted; i++)
+        {
+            rig.Time.Advance(StreamEndDecision.RetryInterval + Grace);
+            await Task.WhenAny(read, Task.Delay(20, TestContext.Current.CancellationToken));
+        }
+        (await read.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)).ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task ACancelThatFindsNoReadYetIsRepeatedUntilTheReadReturnsZero()
+    {
+        var rig = MakeRig();
+        rig.Pipe.IgnoreCancels = 1;
+        var read = StartRead(rig);
+        rig.Decision.NoteExited();
+        rig.Time.Advance(Grace);
+        rig.Pipe.Cancels.ShouldBe(1);
+        read.IsCompleted.ShouldBeFalse("the first cancel found no I/O");
+        rig.Time.Advance(StreamEndDecision.RetryInterval);
+        (await read).ShouldBe(0);
+        rig.Pipe.Cancels.ShouldBe(2);
+        rig.Time.Advance(TimeSpan.FromSeconds(5));
+        rig.Pipe.Cancels.ShouldBe(2, "nothing is pending, so the repeat has stopped");
+    }
+
+    [Fact]
+    public void AReadStartedAfterTheEndIsCancelledStraightAway()
+    {
+        var time = new FakeTimeProvider();
+        var cancels = 0;
+        using var decision = new StreamEndDecision(time, Grace, () => cancels++);
+        decision.ReadStarted();
+        decision.NoteExited();
+        time.Advance(Grace);
+        cancels.ShouldBe(1);
+        decision.ReadStarted();
+        cancels.ShouldBe(2);
+    }
+
+    [Fact]
+    public async Task DataReadAsTheEndLandsWithdrawsTheEnd()
+    {
+        var rig = MakeRig();
+        rig.Decision.NoteExited();
+        var read = StartRead(rig);
+        rig.Time.Advance(Grace);
+        rig.Decision.Ended.ShouldBeTrue();
+        (await read).ShouldBe(0);
+        rig.Decision.ReadStarted();
+        rig.Decision.ReadCompleted(3);
+        rig.Decision.Ended.ShouldBeFalse("a writer is still writing");
     }
 }
