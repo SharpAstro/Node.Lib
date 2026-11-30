@@ -196,7 +196,14 @@ public sealed class ContainedProcessIntegrationTests
         {
             var line = await parent.StandardOutput.ReadLineAsync(TestContext.Current.CancellationToken);
             var childId = int.Parse(line!);
-            child = Process.GetProcessById(childId); // our own handle keeps the id from being reused
+            try
+            {
+                child = Process.GetProcessById(childId); // our own handle keeps the id from being reused
+            }
+            catch (ArgumentException)
+            {
+                // The child is already gone (the parent died and the job closed first), which is what the test wants.
+            }
             await parent.WaitForExitAsync(TestContext.Current.CancellationToken);
 
             // The child sleeps 60 s; it is gone far sooner because the parent's job handle closed.
