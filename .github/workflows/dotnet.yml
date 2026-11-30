@@ -27,6 +27,11 @@ env:
   # exits even when another process holds the write end (a ReadToEnd after a kill no longer waits for that process).
   # Behaviour change, no API change: a grandchild that outlives the contained child and is quiet for 2 s is no longer
   # read from. Unix is unchanged (its reads end when the last writer closes).
+  # 1.4: ContainedProcess.Exited (the launch's one exit task, never faults) and ContainedProcess.WaitForExitAsync(CancellationToken)
+  # added, so a caller needs no Process.WaitForExitAsync of its own. On Windows the stdout and stderr end-after-exit no
+  # longer uses Process.WaitForExitAsync (one exit wait per launch), so its grace always arms.
+  # Not included: Process.WaitForExitAsync on ContainedProcess.Process stays unsafe with other waiters (a BCL issue).
+  # Behaviour change: none for existing APIs.
   VERSION_REV: ${{ github.run_attempt }}
   VERSION_HASH: +${{ github.sha }}
   BUILD_CONF: Release

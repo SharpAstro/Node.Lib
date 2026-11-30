@@ -521,6 +521,27 @@ public sealed class ContainedProcessTests
     }
 
     [Fact]
+    public async Task ExitedComesFromTheLaunchAndWaitForExitAsyncHonoursCancellation()
+    {
+        var os = new FakeOs(Windows());
+        using var contained = ContainedProcess.Start(new ProcessStartInfo("work"), new ProcessLimits(), os);
+
+        contained.Exited.ShouldBeSameAs(os.ExitSource.Task);
+
+        using var cancel = new CancellationTokenSource();
+        var cancelled = contained.WaitForExitAsync(cancel.Token);
+        cancelled.IsCompleted.ShouldBeFalse();
+        await cancel.CancelAsync();
+        await Should.ThrowAsync<OperationCanceledException>(() => cancelled);
+
+        var afterExit = contained.WaitForExitAsync(TestContext.Current.CancellationToken);
+        afterExit.IsCompleted.ShouldBeFalse();
+        os.ExitSource.SetResult();
+        await afterExit.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        contained.Exited.IsCompletedSuccessfully.ShouldBeTrue();
+    }
+
+    [Fact]
     public void ALimitThatFailsWhenMadeIsReportedNotApplied()
     {
         var os = new FakeOs(Windows())
@@ -836,6 +857,7 @@ public sealed class ContainedProcessTests
         public int Released { get; private set; }
         public FakeGroup Group { get; } = new();
         public Process Process { get; } = new();
+        public TaskCompletionSource ExitSource { get; } = new();
         public IReadOnlyDictionary<ContainedLimit, string> Failures { get; init; } = new Dictionary<ContainedLimit, string>();
 
         public ContainmentCapabilities Probe() => caps;
@@ -843,7 +865,7 @@ public sealed class ContainedProcessTests
         public ContainmentLaunch Launch(ProcessStartInfo start, ContainmentPlan plan)
         {
             Launched = plan;
-            return new ContainmentLaunch { Process = Process, Exit = new TaskCompletionSource().Task, Group = Group, Failures = Failures };
+            return new ContainmentLaunch { Process = Process, Exit = ExitSource.Task, Group = Group, Failures = Failures };
         }
 
         public ContainmentLaunch Adopt(Process process, ContainmentPlan plan)
