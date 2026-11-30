@@ -843,13 +843,13 @@ public sealed class ContainedProcessTests
         public ContainmentLaunch Launch(ProcessStartInfo start, ContainmentPlan plan)
         {
             Launched = plan;
-            return new ContainmentLaunch { Process = Process, Group = Group, Failures = Failures };
+            return new ContainmentLaunch { Process = Process, Exit = new TaskCompletionSource().Task, Group = Group, Failures = Failures };
         }
 
         public ContainmentLaunch Adopt(Process process, ContainmentPlan plan)
         {
             Adopted = true;
-            return new ContainmentLaunch { Process = process, Group = Group, Failures = Failures };
+            return new ContainmentLaunch { Process = process, Exit = new TaskCompletionSource().Task, Group = Group, Failures = Failures };
         }
 
         public LimitOutcome Release(IDisposable? group)

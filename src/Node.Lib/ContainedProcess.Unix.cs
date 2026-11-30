@@ -298,6 +298,7 @@ internal sealed class UnixContainmentOs : IContainmentOs
         return new ContainmentLaunch
         {
             Process = process,
+            Exit = ExitTask(process),
             Group = group,
             StandardInput = wrapped.RedirectStandardInput ? process.StandardInput.BaseStream : null,
             StandardOutput = wrapped.RedirectStandardOutput ? process.StandardOutput.BaseStream : null,
@@ -324,7 +325,7 @@ internal sealed class UnixContainmentOs : IContainmentOs
                     break;
             }
         }
-        return new ContainmentLaunch { Process = process, Group = Group(process, plan), Failures = failures };
+        return new ContainmentLaunch { Process = process, Exit = ExitTask(process), Group = Group(process, plan), Failures = failures };
     }
 
     public LimitOutcome Release(IDisposable? group)
@@ -343,6 +344,44 @@ internal sealed class UnixContainmentOs : IContainmentOs
             KillOnExit.Remove(unix);
         }
         return LimitOutcome.Applied(ContainedLimit.DiesWithParent, "the parent no longer kills the child when it exits");
+    }
+
+    /// <summary>
+    /// A task that completes once when the child exits, never faults. It uses a Process of its own (not the caller's), with
+    /// one Exited subscription made here before anyone else has it; HasExited is checked after subscribing, so an exit before
+    /// the subscription is not missed.
+    /// </summary>
+    private static Task ExitTask(Process process)
+    {
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Process watch;
+        try
+        {
+            watch = Process.GetProcessById(process.Id);
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException)
+        {
+            done.TrySetResult(); // already gone
+            return done.Task;
+        }
+        watch.Exited += (_, _) =>
+        {
+            done.TrySetResult();
+            watch.Dispose();
+        };
+        try
+        {
+            watch.EnableRaisingEvents = true;
+            if (watch.HasExited)
+            {
+                done.TrySetResult();
+            }
+        }
+        catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            done.TrySetResult(); // gone under us
+        }
+        return done.Task;
     }
 
     private UnixGroup? Group(Process process, ContainmentPlan plan)

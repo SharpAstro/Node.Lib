@@ -164,7 +164,7 @@ public sealed class ContainedStreamTests
     {
         var rig = MakeRig();
         var exit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var watch = rig.Decision.WatchExit(_ => exit.Task);
+        var watch = rig.Decision.WatchExit(exit.Task);
         var read = StartRead(rig);
         rig.Time.Advance(TimeSpan.FromHours(1));
         read.IsCompleted.ShouldBeFalse();
@@ -173,6 +173,75 @@ public sealed class ContainedStreamTests
         await watch.WaitAsync(TestContext.Current.CancellationToken); // the exit is noted when this task ends
         rig.Time.Advance(Grace);
         (await read).ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task SeveralDecisionsWatchingOneExitTaskAllNoteTheExit()
+    {
+        var exit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var rigs = new[] { MakeRig(), MakeRig(), MakeRig() };
+        var watches = rigs.Select(r => r.Decision.WatchExit(exit.Task)).ToArray();
+        var reads = rigs.Select(StartRead).ToArray();
+        foreach (var rig in rigs)
+        {
+            rig.Time.Advance(TimeSpan.FromHours(1));
+        }
+        reads.ShouldAllBe(r => !r.IsCompleted);
+
+        exit.SetResult();
+        await Task.WhenAll(watches).WaitAsync(TestContext.Current.CancellationToken);
+        foreach (var rig in rigs)
+        {
+            rig.Time.Advance(Grace);
+        }
+        (await Task.WhenAll(reads)).ShouldAllBe(n => n == 0);
+    }
+
+    [Fact]
+    public async Task AFaultedExitTaskEndsNothing()
+    {
+        var rig = MakeRig();
+        var exit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var watch = rig.Decision.WatchExit(exit.Task);
+        var read = StartRead(rig);
+        exit.SetException(new InvalidOperationException("the wait failed"));
+        await watch.WaitAsync(TestContext.Current.CancellationToken);
+        rig.Time.Advance(TimeSpan.FromHours(1));
+        read.IsCompleted.ShouldBeFalse();
+        rig.Decision.Ended.ShouldBeFalse();
+        rig.Pipe.Give(1);
+        (await read).ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task ANeverCompletingExitTaskEndsNothing()
+    {
+        var rig = MakeRig();
+        var watch = rig.Decision.WatchExit(new TaskCompletionSource().Task);
+        var read = StartRead(rig);
+        rig.Time.Advance(TimeSpan.FromHours(1));
+        read.IsCompleted.ShouldBeFalse();
+        rig.Decision.Ended.ShouldBeFalse();
+        rig.Decision.Dispose();
+        await watch.WaitAsync(TestContext.Current.CancellationToken); // a disposed decision stops its watch
+        rig.Pipe.Give(1);
+        (await read).ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task DisposeStopsTheWatchSoALaterExitEndsNothing()
+    {
+        var rig = MakeRig();
+        var exit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var watch = rig.Decision.WatchExit(exit.Task);
+        var read = StartRead(rig);
+        rig.Decision.Dispose();
+        await watch.WaitAsync(TestContext.Current.CancellationToken);
+        exit.SetResult();
+        rig.Time.Advance(TimeSpan.FromHours(1));
+        rig.Pipe.Cancels.ShouldBe(0);
+        rig.Pipe.Give(1);
+        (await read).ShouldBe(1);
     }
 
     [Fact]
