@@ -506,16 +506,24 @@ public sealed class ContainedProcessTests
         forgotten.ShouldBe(1);
         group.KillsOnExit.ShouldBeFalse();
 
-        // The failing step runs after StopKilling: the group must already have stopped killing when forgetting is attempted.
-        bool? killingWhenForgetting = null;
-        var throwing = new UnixGroup(null, killOnExit: true, pdeathsig: false, forget: g =>
-        {
-            killingWhenForgetting = g.KillsOnExit;
-            throw new InvalidOperationException("forget");
-        });
+        // A throwing forget must not skip the rest: the old Dispose let it escape before the watch was disposed.
+        // An unstarted Process as the watch makes KillNow's HasExited throw InvalidOperationException, which it swallows.
+        using var spy = new SpyProcess();
+        var throwing = new UnixGroup(spy, killOnExit: true, pdeathsig: false, forget: _ => throw new InvalidOperationException("forget"));
         Should.Throw<InvalidOperationException>(throwing.Dispose);
-        killingWhenForgetting.ShouldBe(false, "StopKilling ran before the failing step");
-        throwing.KillsOnExit.ShouldBeFalse();
+        throwing.KillsOnExit.ShouldBeFalse("StopKilling ran although an earlier step was not clean");
+        spy.WasDisposed.ShouldBeTrue("the watch is disposed even when forgetting throws");
+    }
+
+    private sealed class SpyProcess : Process
+    {
+        public bool WasDisposed { get; private set; }
+
+        protected override void Dispose(bool disposing)
+        {
+            WasDisposed = true;
+            base.Dispose(disposing);
+        }
     }
 
     [Fact]
