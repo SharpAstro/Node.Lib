@@ -30,6 +30,22 @@ public sealed class ContainedProcessTests
         }
     }
 
+    [Fact]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public void StdioPipesWithOnlyOutputRedirectedAlsoMakeNoEndInheritable()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Windows handle flags: the pipes are kernel handles only Windows has.");
+        var start = new ProcessStartInfo("unused") { RedirectStandardOutput = true };
+        using var pipes = new WindowsContainmentOs.StdioPipes(start);
+
+        var child = pipes.ChildHandles();
+        child.Length.ShouldBe(3, "stdin and stderr are stood in for by duplicated or NUL handles");
+        foreach (var handle in child.Concat(pipes.ParentHandles()))
+        {
+            WindowsContainmentOs.StdioPipes.IsInheritable(handle).ShouldBeFalse($"handle {handle} must not be inheritable before CreateProcess");
+        }
+    }
+
     private static ContainmentCapabilities Windows(bool job = true, bool eco = true, bool rate = true, string? why = null) => new()
     {
         Os = ContainmentOsKind.Windows, JobObject = job, JobObjectReason = why, CpuRateControl = rate, EcoQos = eco, ProcessorCount = 8,

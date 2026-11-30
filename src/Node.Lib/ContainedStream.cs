@@ -18,11 +18,18 @@ internal sealed class StreamEndDecision : IDisposable
     /// <summary>How long after the child's exit a read may find nothing before the stream ends.</summary>
     internal static readonly TimeSpan DefaultGrace = TimeSpan.FromSeconds(2);
 
+    /// <summary>
+    /// While the stream has ended and a read is still pending, the cancel is repeated this often: a cancel only hits I/O
+    /// already issued, and a read can be pending in the stream before it has reached the kernel read (a busy thread pool).
+    /// </summary>
+    internal static readonly TimeSpan RetryInterval = TimeSpan.FromMilliseconds(100);
+
     private readonly TimeProvider _time;
     private readonly Action _cancel;
     private readonly object _gate = new();
     private readonly CancellationTokenSource _watchStop = new();
     private ITimer? _timer;
+    private ITimer? _retry;
     private long _generation;
     private int _pending;
     private bool _exited;
@@ -82,6 +89,13 @@ internal sealed class StreamEndDecision : IDisposable
         lock (_gate)
         {
             _pending++;
+            if (_ended && !_disposed)
+            {
+                // Ended while this read was not yet pending (or it raced the end): cancel it straight away, and keep trying.
+                _cancel();
+                StartRetry();
+                return;
+            }
             ArmIfNeeded();
         }
     }
@@ -94,6 +108,16 @@ internal sealed class StreamEndDecision : IDisposable
             _pending--;
             // Whatever came back, the wait this read was under is over; a further read waits afresh.
             Disarm();
+            if (_pending <= 0)
+            {
+                StopRetry();
+            }
+            if (bytes > 0)
+            {
+                // Data came back after the end (the end landed as the read returned): a writer is still writing, so the end is
+                // withdrawn and the next read that finds nothing is given the grace again.
+                _ended = false;
+            }
         }
     }
 
@@ -107,6 +131,7 @@ internal sealed class StreamEndDecision : IDisposable
             }
             _disposed = true;
             Disarm();
+            StopRetry();
         }
         _watchStop.Cancel();
         _watchStop.Dispose();
@@ -140,6 +165,34 @@ internal sealed class StreamEndDecision : IDisposable
             _ended = true;
             Disarm();
             // Under the lock, so Dispose (which closes the handle the cancel uses) cannot run between the check and the cancel.
+            _cancel();
+            StartRetry();
+        }
+    }
+
+    private void StartRetry()
+    {
+        if (_retry is null && !_disposed && _pending > 0)
+        {
+            _retry = _time.CreateTimer(_ => Retry(), null, RetryInterval, RetryInterval);
+        }
+    }
+
+    private void StopRetry()
+    {
+        _retry?.Dispose();
+        _retry = null;
+    }
+
+    private void Retry()
+    {
+        lock (_gate)
+        {
+            if (_disposed || !_ended || _pending <= 0)
+            {
+                StopRetry();
+                return;
+            }
             _cancel();
         }
     }
