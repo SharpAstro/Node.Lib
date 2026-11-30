@@ -12,6 +12,24 @@ namespace Node.Lib.Tests;
 /// </summary>
 public sealed class ContainedProcessTests
 {
+    [Fact]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public void StdioPipesMakeNoEndInheritableUntilTheLaunch()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Windows handle flags: the pipes are kernel handles only Windows has.");
+        var start = new ProcessStartInfo("unused") { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        using var pipes = new WindowsContainmentOs.StdioPipes(start);
+
+        var child = pipes.ChildHandles();
+        var parent = pipes.ParentHandles();
+        child.Length.ShouldBe(3);
+        parent.Length.ShouldBe(3);
+        foreach (var handle in child.Concat(parent))
+        {
+            WindowsContainmentOs.StdioPipes.IsInheritable(handle).ShouldBeFalse($"handle {handle} must not be inheritable before CreateProcess");
+        }
+    }
+
     private static ContainmentCapabilities Windows(bool job = true, bool eco = true, bool rate = true, string? why = null) => new()
     {
         Os = ContainmentOsKind.Windows, JobObject = job, JobObjectReason = why, CpuRateControl = rate, EcoQos = eco, ProcessorCount = 8,
