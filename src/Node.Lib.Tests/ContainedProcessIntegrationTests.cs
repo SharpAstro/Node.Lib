@@ -182,18 +182,6 @@ public sealed class ContainedProcessIntegrationTests
         }
     }
 
-    private static void KillQuietly(int id)
-    {
-        try
-        {
-            using var process = Process.GetProcessById(id);
-            process.Kill(entireProcessTree: true);
-        }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
-        {
-        }
-    }
-
     [Fact]
     public async Task TheChildDiesWithItsParent()
     {
@@ -203,11 +191,12 @@ public sealed class ContainedProcessIntegrationTests
         parentStart.ArgumentList.Add("60");
 
         using var parent = Process.Start(parentStart)!;
-        var childId = 0;
+        Process? child = null;
         try
         {
             var line = await parent.StandardOutput.ReadLineAsync(TestContext.Current.CancellationToken);
-            childId = int.Parse(line!);
+            var childId = int.Parse(line!);
+            child = Process.GetProcessById(childId); // our own handle keeps the id from being reused
             await parent.WaitForExitAsync(TestContext.Current.CancellationToken);
 
             // The child sleeps 60 s; it is gone far sooner because the parent's job handle closed.
@@ -219,9 +208,10 @@ public sealed class ContainedProcessIntegrationTests
             {
                 parent.Kill(entireProcessTree: true);
             }
-            if (childId != 0)
+            if (child is not null)
             {
-                KillQuietly(childId);
+                KillQuietly(child);
+                child.Dispose();
             }
         }
     }
@@ -308,7 +298,7 @@ public sealed class ContainedProcessIntegrationTests
     {
         NeedWindows();
         var contained = ContainedProcess.Start(Child("sleep", "20"), new ProcessLimits { MemoryMaxBytes = 128L << 20 });
-        var id = contained.Process.Id;
+        using var own = Process.GetProcessById(contained.Process.Id); // survives contained.Dispose and holds the id
         try
         {
             var job = contained.Group.ShouldBeOfType<WindowsJob>();
@@ -320,11 +310,11 @@ public sealed class ContainedProcessIntegrationTests
 
             contained.Dispose();
             await Task.Delay(300, TestContext.Current.CancellationToken);
-            IsGone(id).ShouldBeFalse("a released child outlives the closed job handle");
+            own.HasExited.ShouldBeFalse("a released child outlives the closed job handle");
         }
         finally
         {
-            KillQuietly(id);
+            KillQuietly(own);
         }
     }
 
@@ -334,7 +324,7 @@ public sealed class ContainedProcessIntegrationTests
     {
         NeedWindows();
         using var running = Process.Start(Child("sleep", "20"))!;
-        var id = running.Id; // ContainedProcess disposes the process it was given
+        using var own = Process.GetProcessById(running.Id); // ContainedProcess disposes the process it was given
         try
         {
             using var contained = ContainedProcess.Contain(running, new ProcessLimits { MemoryMaxBytes = 128L << 20, Background = true });
@@ -345,7 +335,7 @@ public sealed class ContainedProcessIntegrationTests
         }
         finally
         {
-            KillQuietly(id);
+            KillQuietly(own);
         }
     }
 
@@ -359,23 +349,32 @@ public sealed class ContainedProcessIntegrationTests
         start.RedirectStandardError = true;
         start.RedirectStandardInput = true;
         using var contained = ContainedProcess.Start(start, new ProcessLimits { DiesWithParent = false });
-        string? line = null;
+        Process? grandchild = null;
         try
         {
             contained.StandardInput.ShouldNotBeNull();
             contained.StandardOutput.ShouldNotBeNull();
             contained.StandardError.ShouldNotBeNull();
             using var reader = new StreamReader(contained.StandardOutput);
-            line = await reader.ReadLineAsync(TestContext.Current.CancellationToken);
+            var line = await reader.ReadLineAsync(TestContext.Current.CancellationToken);
+            var grandchildId = int.Parse(line!);
+            grandchildId.ShouldBeGreaterThan(0);
+            try
+            {
+                grandchild = Process.GetProcessById(grandchildId); // may already be gone
+            }
+            catch (ArgumentException)
+            {
+            }
             (await ExitCodeOf(contained)).ShouldBe(0);
-            int.Parse(line!).ShouldBeGreaterThan(0);
         }
         finally
         {
             KillQuietly(contained.Process);
-            if (int.TryParse(line, out var grandchild))
+            if (grandchild is not null)
             {
                 KillQuietly(grandchild);
+                grandchild.Dispose();
             }
         }
     }
