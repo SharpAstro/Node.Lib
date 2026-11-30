@@ -129,6 +129,12 @@ internal sealed record ContainmentLaunch
 {
     public required Process Process { get; init; }
 
+    /// <summary>
+    /// Completes once, when the child exits, and never faults. One per launch, made before the Process is handed out and
+    /// without Process.Exited on it, so no other waiter on that Process can make this launch miss the exit.
+    /// </summary>
+    public required Task Exit { get; init; }
+
     /// <summary>The group (a job handle) that Release and Dispose act on; null when there is none.</summary>
     public IDisposable? Group { get; init; }
 

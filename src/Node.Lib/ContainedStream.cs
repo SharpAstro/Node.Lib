@@ -54,22 +54,25 @@ internal sealed class StreamEndDecision : IDisposable
         get { lock (_gate) { return _ended; } }
     }
 
-    /// <summary>Learns of the exit from <paramref name="waitForExit"/> (a process exit wait); stops with <see cref="Dispose"/>.</summary>
-    /// <returns>A task that ends once the exit is noted, or the wait failed or was stopped.</returns>
-    public Task WatchExit(Func<CancellationToken, Task> waitForExit)
+    /// <summary>
+    /// Learns of the exit from <paramref name="exit"/>, the launch's one exit task (shared by every decision of a launch, so no
+    /// decision waits on the process itself); stops with <see cref="Dispose"/>.
+    /// </summary>
+    /// <returns>A task that ends once the exit is noted, or the exit task faulted or the watch was stopped.</returns>
+    public Task WatchExit(Task exit)
     {
-        ArgumentNullException.ThrowIfNull(waitForExit);
+        ArgumentNullException.ThrowIfNull(exit);
         var stop = _watchStop.Token;
         return Task.Run(async () =>
         {
             try
             {
-                await waitForExit(stop).ConfigureAwait(false);
+                await exit.WaitAsync(stop).ConfigureAwait(false);
                 NoteExited();
             }
             catch
             {
-                // Disposed, or the process was disposed under the wait: no exit is learned, nothing is ended.
+                // Disposed, or the exit task faulted: no exit is learned, nothing is ended.
             }
         }, CancellationToken.None);
     }

@@ -121,17 +121,20 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
             process.Dispose();
             throw new InvalidOperationException($"The contained child could not be resumed and was ended: ResumeThread failed: {resumeError}");
         }
+        // The one exit task of this launch, from its own duplicate of the handle (info.Process is closed next).
+        var exit = ExitTask(info.Process);
         CloseHandle(info.Thread);
         CloseHandle(info.Process);
 
         return new ContainmentLaunch
         {
             Process = process,
+            Exit = exit,
             Group = job,
             Failures = failures,
             StandardInput = pipes.TakeInput(),
-            StandardOutput = Ending(pipes.TakeOutput(), process),
-            StandardError = Ending(pipes.TakeError(), process),
+            StandardOutput = Ending(pipes.TakeOutput(), exit),
+            StandardError = Ending(pipes.TakeError(), exit),
         };
     }
 
@@ -139,7 +142,7 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
     /// Wraps a read end so it ends a grace period after the child exits even when an unrelated process inherited the write
     /// end (native CreateProcess with inheritance outside the BCL's lock, or a runtime without the lock field): the pending read is cancelled with CancelIoEx on the pipe handle.
     /// </summary>
-    private Stream? Ending(Stream? stream, Process process)
+    private Stream? Ending(Stream? stream, Task exit)
     {
         if (stream is not AnonymousPipeClientStream pipe)
         {
@@ -147,7 +150,7 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
         }
         var handle = pipe.SafePipeHandle.DangerousGetHandle();
         var decision = new StreamEndDecision(_time, StreamEndDecision.DefaultGrace, () => CancelIoEx(handle, 0));
-        decision.WatchExit(process.WaitForExitAsync);
+        decision.WatchExit(exit);
         return new EndingReadStream(pipe, decision);
     }
 
@@ -155,7 +158,30 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
     {
         var failures = new Dictionary<ContainedLimit, string>();
         var job = Apply(process.SafeHandle.DangerousGetHandle(), plan, failures);
-        return new ContainmentLaunch { Process = process, Group = job, Failures = failures };
+        return new ContainmentLaunch { Process = process, Exit = ExitTask(process.SafeHandle.DangerousGetHandle()), Group = job, Failures = failures };
+    }
+
+    /// <summary>
+    /// A task that completes once when the process exits, never faults. It waits on its own duplicate of the handle with one
+    /// registered thread-pool wait (no thread blocked, no polling, no Process.Exited), then unregisters and closes the duplicate.
+    /// If the handle cannot be duplicated the task never completes: no exit is learned, and no stream is ended by it.
+    /// </summary>
+    private static Task ExitTask(nint process)
+    {
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!DuplicateHandle(GetCurrentProcess(), process, GetCurrentProcess(), out var copy, 0, false, DuplicateSameAccess))
+        {
+            return done.Task;
+        }
+        var wait = new ManualResetEvent(false) { SafeWaitHandle = new SafeWaitHandle(copy, ownsHandle: true) };
+        var registered = ThreadPool.RegisterWaitForSingleObject(wait, static (state, _) => ((TaskCompletionSource)state!).TrySetResult(), done, Timeout.Infinite, executeOnlyOnce: true);
+        // Set up after the registration is assigned, so it is always the one unregistered; closes the duplicate with the wait handle.
+        _ = done.Task.ContinueWith(_ =>
+        {
+            registered.Unregister(null);
+            wait.Dispose();
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        return done.Task;
     }
 
     public LimitOutcome Release(IDisposable? group)
