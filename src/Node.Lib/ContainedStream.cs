@@ -101,6 +101,10 @@ internal sealed class StreamEndDecision : IDisposable
     {
         lock (_gate)
         {
+            if (_disposed)
+            {
+                return;
+            }
             _disposed = true;
             Disarm();
         }
