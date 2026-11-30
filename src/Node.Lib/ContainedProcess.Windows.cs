@@ -137,7 +137,7 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
 
     /// <summary>
     /// Wraps a read end so it ends a grace period after the child exits even when an unrelated process inherited the write
-    /// end (during the CreateProcess window): the pending read is cancelled with CancelIoEx on the pipe handle.
+    /// end (native CreateProcess with inheritance outside the BCL's lock, or a runtime without the lock field): the pending read is cancelled with CancelIoEx on the pipe handle.
     /// </summary>
     private Stream? Ending(Stream? stream, Process process)
     {
@@ -335,12 +335,7 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
         return changes;
     }
 
-    // The child ends are inheritable only from the last step before CreateProcess, and only inside the BCL's own
-    // process-creation lock (Process.s_createProcessLock, found by CreateProcessLock), so no Process.Start on another
-    // thread of this process can pick them up: WithInheritableEnds sets inherit, creates and clears inherit under it.
-    // When the field is missing (a later runtime renamed it) the lock is null and the window is the CreateProcess call
-    // alone. Native code that calls CreateProcess with inheritance outside the BCL can still inherit during that call, so
-    // EndingReadStream and StreamEndDecision keep bounding the effect on a reader: the stream ends a grace period after the child exits.
+    // Reads the BCL's process-creation lock (Process.s_createProcessLock) without reflection.
     [UnsafeAccessor(UnsafeAccessorKind.StaticField, Name = "s_createProcessLock")]
     private static extern ref object? CreateProcessLockField(Process? unused);
 
@@ -362,6 +357,12 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
         }
     }
 
+    // The child ends are inheritable only from the last step before CreateProcess, and only inside the BCL's own
+    // process-creation lock (Process.s_createProcessLock, found by CreateProcessLock), so no Process.Start on another
+    // thread of this process can pick them up: WithInheritableEnds sets inherit, creates and clears inherit under it.
+    // When the field is missing (a later runtime renamed it) the lock is null and the window is the CreateProcess call
+    // alone. Native code that calls CreateProcess with inheritance outside the BCL can still inherit during that call, so
+    // EndingReadStream and StreamEndDecision keep bounding the effect on a reader: the stream ends a grace period after the child exits.
     /// <summary>
     /// Makes the handles inheritable, runs <paramref name="create"/> (the CreateProcess call) and makes them
     /// non-inheritable again in a finally, all under <paramref name="gate"/> when it is not null.
