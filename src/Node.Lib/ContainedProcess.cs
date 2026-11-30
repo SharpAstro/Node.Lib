@@ -16,6 +16,7 @@ public sealed class ContainedProcess : IDisposable
     private ContainedProcess(ContainmentLaunch launch, ContainmentReport report, IContainmentOs os)
     {
         Process = launch.Process;
+        Exited = launch.Exit;
         Report = report;
         _os = os;
         _group = launch.Group;
@@ -44,8 +45,26 @@ public sealed class ContainedProcess : IDisposable
     /// <summary>The group (a Windows job) the limits live in; for tests that read the limits back.</summary>
     internal IDisposable? Group => _group;
 
-    /// <summary>The started process.</summary>
+    /// <summary>
+    /// The started process. Do not call <see cref="Process.WaitForExitAsync(CancellationToken)"/> on it, or add
+    /// <see cref="Process.Exited"/> handlers, concurrently with other waiters: the BCL adds Exited handlers without a
+    /// lock, so one can be lost and its wait never ends. Use <see cref="Exited"/> or <see cref="WaitForExitAsync(CancellationToken)"/>,
+    /// which come from the launch's one exit wait.
+    /// </summary>
     public Process Process { get; }
+
+    /// <summary>
+    /// Completes once, when the child exits (on every OS); never faults. It is the launch's one exit task, shared by
+    /// every caller and by the stdout and stderr end decisions, so any number of waiters can await it safely.
+    /// </summary>
+    public Task Exited { get; }
+
+    /// <summary>
+    /// Completes when the child has exited, or throws <see cref="OperationCanceledException"/> when
+    /// <paramref name="cancellationToken"/> is cancelled first. Built on <see cref="Exited"/>, so it is safe with any
+    /// number of other waiters (unlike <see cref="Process.WaitForExitAsync(CancellationToken)"/> on <see cref="Process"/>).
+    /// </summary>
+    public Task WaitForExitAsync(CancellationToken cancellationToken) => Exited.WaitAsync(cancellationToken);
 
     /// <summary>Each asked limit and what became of it.</summary>
     public ContainmentReport Report { get; }
