@@ -222,13 +222,15 @@ public sealed class ContainedStreamTests
     public async Task DataReadAsTheEndLandsWithdrawsTheEnd()
     {
         var rig = MakeRig();
-        rig.Decision.NoteExited();
+        // The read is pending when the end lands, and the cancel finds no I/O: the data arrives instead, through the stream.
+        rig.Pipe.IgnoreCancels = 1;
         var read = StartRead(rig);
+        rig.Decision.NoteExited();
         rig.Time.Advance(Grace);
         rig.Decision.Ended.ShouldBeTrue();
-        (await read).ShouldBe(0);
+        read.IsCompleted.ShouldBeFalse();
         rig.Pipe.Give(3);
-        (await StartRead(rig)).ShouldBe(3);
+        (await read).ShouldBe(3);
         rig.Decision.Ended.ShouldBeFalse("a writer is still writing");
     }
 }
