@@ -1,7 +1,8 @@
 namespace Node.Lib.Processes;
 
-// On Windows a child's output pipe can have its write end inherited by an unrelated process (a Process.Start on another
-// thread during the CreateProcess call), so the reader never sees end of stream when the child exits. These two types end
+// On Windows a child's output pipe can have its write end inherited by an unrelated process (native CreateProcess with
+// inheritance outside the BCL's process-creation lock, or any Process.Start on a runtime without that lock field; a BCL
+// Process.Start cannot while the lock is held), so the reader never sees end of stream when the child exits. These two types end
 // the stream a grace period after the child exits: the decision (when) is here, driven by a TimeProvider and an injected
 // cancel, so it is tested with fakes; the Windows layer supplies the cancel (CancelIoEx on the pipe handle).
 //
