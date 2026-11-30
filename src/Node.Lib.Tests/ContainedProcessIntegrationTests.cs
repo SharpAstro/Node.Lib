@@ -679,8 +679,8 @@ public sealed class ContainedProcessIntegrationTests
             try
             {
                 await Task.WhenAll(contained, plain).WaitAsync(Deadline, TestContext.Current.CancellationToken);
-                var child = contained.Result;
-                var sleeper = plain.Result;
+                var child = await contained;
+                var sleeper = await plain;
 
                 using var error = new StreamReader(child.StandardError!);
                 using var output = new StreamReader(child.StandardOutput!);
@@ -699,13 +699,13 @@ public sealed class ContainedProcessIntegrationTests
                 // Each start may have succeeded even when the other failed or the wait timed out.
                 if (plain.IsCompletedSuccessfully)
                 {
-                    KillQuietly(plain.Result);
-                    plain.Result.Dispose();
+                    using var sleeper = await plain;
+                    KillQuietly(sleeper);
                 }
                 if (contained.IsCompletedSuccessfully)
                 {
-                    KillQuietly(contained.Result.Process);
-                    contained.Result.Dispose();
+                    using var child = await contained;
+                    KillQuietly(child.Process);
                 }
             }
         }
