@@ -35,6 +35,10 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
 
     public ContainmentOsKind Kind => ContainmentOsKind.Windows;
 
+    private readonly TimeProvider _time;
+
+    public WindowsContainmentOs(TimeProvider? time = null) => _time = time ?? TimeProvider.System;
+
     public ContainmentCapabilities Probe()
     {
         // A job can almost always be created; whether the child can join (a parent's job may refuse a nested one) is only
@@ -125,9 +129,25 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
             Group = job,
             Failures = failures,
             StandardInput = pipes.TakeInput(),
-            StandardOutput = pipes.TakeOutput(),
-            StandardError = pipes.TakeError(),
+            StandardOutput = Ending(pipes.TakeOutput(), process),
+            StandardError = Ending(pipes.TakeError(), process),
         };
+    }
+
+    /// <summary>
+    /// Wraps a read end so it ends a grace period after the child exits even when an unrelated process inherited the write
+    /// end (during the CreateProcess window): the pending read is cancelled with CancelIoEx on the pipe handle.
+    /// </summary>
+    private Stream? Ending(AnonymousPipeClientStream? pipe, Process process)
+    {
+        if (pipe is null)
+        {
+            return null;
+        }
+        var handle = pipe.SafePipeHandle.DangerousGetHandle();
+        var decision = new StreamEndDecision(_time, StreamEndDecision.DefaultGrace, () => CancelIoEx(handle, 0));
+        decision.WatchExit(process.WaitForExitAsync);
+        return new EndingReadStream(pipe, decision);
     }
 
     public ContainmentLaunch Adopt(Process process, ContainmentPlan plan)
@@ -608,6 +628,10 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
     private static unsafe partial bool CreateProcess(string? applicationName, char* commandLine, nint processAttributes, nint threadAttributes,
         [MarshalAs(UnmanagedType.Bool)] bool inheritHandles, uint creationFlags, char* environment, string? currentDirectory,
         ref StartupInfoEx startupInfo, out ProcessInformation processInformation);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool CancelIoEx(nint file, nint overlapped);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
