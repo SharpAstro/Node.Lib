@@ -511,7 +511,7 @@ public sealed class ContainedProcessTests
         using var spy = new SpyProcess();
         var throwing = new UnixGroup(spy, killOnExit: true, pdeathsig: false, forget: _ => throw new InvalidOperationException("forget"));
         Should.Throw<InvalidOperationException>(throwing.Dispose);
-        throwing.KillsOnExit.ShouldBeFalse("StopKilling ran although an earlier step was not clean");
+        throwing.KillsOnExit.ShouldBeFalse("StopKilling must still run (KillsOnExit false) although forgetting threw");
         spy.WasDisposed.ShouldBeTrue("the watch is disposed even when forgetting throws");
     }
 
