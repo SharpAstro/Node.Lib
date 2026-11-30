@@ -32,6 +32,60 @@ public sealed class ContainedProcessTests
 
     [Fact]
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public void TheCreateProcessLockFinderReturnsTheBclLockOnThisRuntime()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Process.s_createProcessLock is a Windows BCL field.");
+        WindowsContainmentOs.FindCreateProcessLock().ShouldNotBeNull();
+    }
+
+    [Fact]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public void TheInheritStepRunsUnderTheLockAndLeavesEveryChildEndNonInheritable()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Windows handle flags: the pipes are kernel handles only Windows has.");
+        var start = new ProcessStartInfo("unused") { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        using var pipes = new WindowsContainmentOs.StdioPipes(start);
+        var gate = new object();
+        var child = pipes.ChildHandles();
+        var entered = false;
+        var inheritableDuring = new List<bool>();
+
+        WindowsContainmentOs.WithInheritableEnds(gate, child, () =>
+        {
+            entered = Monitor.IsEntered(gate);
+            inheritableDuring.AddRange(child.Select(WindowsContainmentOs.StdioPipes.IsInheritable));
+            return 0;
+        });
+
+        entered.ShouldBeTrue();
+        inheritableDuring.ShouldAllBe(i => i);
+        Monitor.IsEntered(gate).ShouldBeFalse();
+        child.ShouldAllBe(h => !WindowsContainmentOs.StdioPipes.IsInheritable(h));
+    }
+
+    [Fact]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public void TheInheritStepWithNoLockStillRunsAndLeavesEveryChildEndNonInheritable()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Windows handle flags: the pipes are kernel handles only Windows has.");
+        var start = new ProcessStartInfo("unused") { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        using var pipes = new WindowsContainmentOs.StdioPipes(start);
+        var child = pipes.ChildHandles();
+        var ran = false;
+
+        Should.Throw<InvalidOperationException>(() => WindowsContainmentOs.WithInheritableEnds<int>(null, child, () =>
+        {
+            ran = true;
+            child.ShouldAllBe(h => WindowsContainmentOs.StdioPipes.IsInheritable(h));
+            throw new InvalidOperationException("the launch failed");
+        }));
+
+        ran.ShouldBeTrue();
+        child.ShouldAllBe(h => !WindowsContainmentOs.StdioPipes.IsInheritable(h), "a failed launch must still clear inherit");
+    }
+
+    [Fact]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     public void StdioPipesWithOnlyOutputRedirectedAlsoMakeNoEndInheritable()
     {
         Assert.SkipUnless(OperatingSystem.IsWindows(), "Windows handle flags: the pipes are kernel handles only Windows has.");
