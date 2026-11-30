@@ -138,11 +138,11 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
     /// Wraps a read end so it ends a grace period after the child exits even when an unrelated process inherited the write
     /// end (during the CreateProcess window): the pending read is cancelled with CancelIoEx on the pipe handle.
     /// </summary>
-    private Stream? Ending(AnonymousPipeClientStream? pipe, Process process)
+    private Stream? Ending(Stream? stream, Process process)
     {
-        if (pipe is null)
+        if (stream is not AnonymousPipeClientStream pipe)
         {
-            return null;
+            return stream;
         }
         var handle = pipe.SafePipeHandle.DangerousGetHandle();
         var decision = new StreamEndDecision(_time, StreamEndDecision.DefaultGrace, () => CancelIoEx(handle, 0));
