@@ -5,6 +5,8 @@ using Node.Lib.Processes;
 //   sleep <seconds>   sleeps, then exits 0
 //   alloc <MB>        commits and touches every page of N MB, sleeps a moment, exits 0 (a failed allocation exits 3)
 //   parent <seconds>  starts a contained child in sleep mode, writes its pid to stdout, exits
+//   hold <seconds>    starts a plain (not contained) child that sleeps <seconds> and so inherits this process's stdio, writes its pid,
+//                     then sleeps too (a blocking sleep, not a poll); the inheritor keeps a redirected pipe's write end open
 //   cwd               writes its working directory, exits
 //   env <NAME>        writes the variable's value, or <unset> when it is not set, exits
 //   echo <args...>    writes each argument on its own line, exits
@@ -14,6 +16,7 @@ return args switch
     ["sleep", var seconds] => Sleep(int.Parse(seconds)),
     ["alloc", var megabytes] => Allocate(int.Parse(megabytes)),
     ["parent", var seconds] => Parent(int.Parse(seconds)),
+    ["hold", var seconds] => Hold(int.Parse(seconds)),
     ["cwd"] => Write(Environment.CurrentDirectory),
     ["env", var name] => Write(Environment.GetEnvironmentVariable(name) ?? "<unset>"),
     ["echo", .. var rest] => Write(rest),
@@ -62,6 +65,18 @@ static int Parent(int seconds)
     return 0; // the child is not disposed: it ends with this process, through the job
 }
 
+static int Hold(int seconds)
+{
+    var start = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, CreateNoWindow = true };
+    start.ArgumentList.Add("sleep");
+    start.ArgumentList.Add(seconds.ToString());
+    using var holder = Process.Start(start)!;
+    Console.Out.WriteLine(holder.Id);
+    Console.Out.Flush();
+    Thread.Sleep(TimeSpan.FromSeconds(seconds));
+    return 0;
+}
+
 static int Write(params string[] lines)
 {
     foreach (var line in lines)
@@ -81,6 +96,6 @@ static int Cat()
 
 static int Usage()
 {
-    Console.Error.WriteLine("usage: sleep <seconds> | alloc <MB> | parent <seconds> | cwd | env <NAME> | echo <args...> | cat");
+    Console.Error.WriteLine("usage: sleep <seconds> | alloc <MB> | parent <seconds> | hold <seconds> | cwd | env <NAME> | echo <args...> | cat");
     return 2;
 }

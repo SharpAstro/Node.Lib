@@ -27,10 +27,18 @@ public sealed class ContainedProcess : IDisposable
     /// <summary>The write end of the child's stdin when <see cref="ProcessStartInfo.RedirectStandardInput"/> was set; otherwise null.</summary>
     public Stream? StandardInput { get; }
 
-    /// <summary>The read end of the child's stdout when redirected; otherwise null. (<see cref="Process"/> has no streams of its own here.)</summary>
+    /// <summary>
+    /// The read end of the child's stdout when redirected; otherwise null. (<see cref="Process"/> has no streams of its own here.)
+    /// On Windows the stream ends a grace period (a couple of seconds) after the child exits even when another process holds
+    /// the write end, so a read never blocks for as long as that process lives; data still in the pipe is read first.
+    /// </summary>
+    // Unix needs no such grace: its Process.Start runs inside the BCL's process-creation lock, so no unrelated process can inherit the pipe.
     public Stream? StandardOutput { get; }
 
-    /// <summary>The read end of the child's stderr when redirected; otherwise null.</summary>
+    /// <summary>
+    /// The read end of the child's stderr when redirected; otherwise null. On Windows it ends a grace period after the
+    /// child exits even when another process holds the write end, as <see cref="StandardOutput"/> does.
+    /// </summary>
     public Stream? StandardError { get; }
 
     /// <summary>The group (a Windows job) the limits live in; for tests that read the limits back.</summary>
