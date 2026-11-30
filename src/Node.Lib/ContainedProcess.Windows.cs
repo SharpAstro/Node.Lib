@@ -2,6 +2,7 @@ using System.Collections;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using Microsoft.Win32.SafeHandles;
@@ -334,10 +335,74 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
         return changes;
     }
 
-    // The child ends are inheritable only from the last step before CreateProcess, so the window in which a Process.Start
-    // on another thread can pick them up is the CreateProcess call alone, not the whole pipe setup. It is shortened, not
-    // closed: a concurrent Process.Start can still inherit during that call, and the BCL's s_createProcessLock is
-    // private, so there is no way to take it. EndingReadStream and StreamEndDecision bound the effect on a reader: the stream ends a grace period after the child exits.
+    // The child ends are inheritable only from the last step before CreateProcess, and only inside the BCL's own
+    // process-creation lock (Process.s_createProcessLock, found by CreateProcessLock), so no Process.Start on another
+    // thread of this process can pick them up: WithInheritableEnds sets inherit, creates and clears inherit under it.
+    // When the field is missing (a later runtime renamed it) the lock is null and the window is the CreateProcess call
+    // alone. Native code that calls CreateProcess with inheritance outside the BCL can still inherit during that call, so
+    // EndingReadStream and StreamEndDecision keep bounding the effect on a reader: the stream ends a grace period after the child exits.
+    [UnsafeAccessor(UnsafeAccessorKind.StaticField, Name = "s_createProcessLock")]
+    private static extern ref object? CreateProcessLockField(Process? unused);
+
+    private static readonly Lazy<object?> CachedCreateProcessLock = new(FindCreateProcessLock);
+
+    /// <summary>The BCL's process-creation lock object, or null when this runtime has no such field.</summary>
+    internal static object? CreateProcessLock() => CachedCreateProcessLock.Value;
+
+    /// <summary>Reads Process.s_createProcessLock without reflection; any failure (a renamed field) gives null.</summary>
+    internal static object? FindCreateProcessLock()
+    {
+        try
+        {
+            return CreateProcessLockField(null);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Makes the handles inheritable, runs <paramref name="create"/> (the CreateProcess call) and makes them
+    /// non-inheritable again in a finally, all under <paramref name="gate"/> when it is not null.
+    /// </summary>
+    internal static T WithInheritableEnds<T>(object? gate, nint[] handles, Func<T> create)
+    {
+        var entered = false;
+        try
+        {
+            if (gate is not null)
+            {
+                Monitor.Enter(gate, ref entered);
+            }
+            try
+            {
+                foreach (var handle in handles)
+                {
+                    if (!SetHandleInformation(handle, HandleFlagInherit, HandleFlagInherit))
+                    {
+                        throw new Win32Exception(Marshal.GetLastPInvokeError(), "SetHandleInformation could not make a child end inheritable");
+                    }
+                }
+                return create();
+            }
+            finally
+            {
+                foreach (var handle in handles)
+                {
+                    SetHandleInformation(handle, HandleFlagInherit, 0);
+                }
+            }
+        }
+        finally
+        {
+            if (entered)
+            {
+                Monitor.Exit(gate!);
+            }
+        }
+    }
+
     private static unsafe ProcessInformation CreateSuspended(string commandLine, string environmentBlock, string? workingDirectory, bool noWindow, StdioPipes pipes)
     {
         var startup = new StartupInfoEx { StartupInfo = { Size = sizeof(StartupInfoEx) } };
@@ -372,24 +437,21 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
                 inherit = true;
             }
 
-            // Last step before CreateProcess: the ends are inheritable for the CreateProcess call alone.
-            foreach (var handle in inheritable)
-            {
-                if (!SetHandleInformation(handle, HandleFlagInherit, HandleFlagInherit))
-                {
-                    throw new Win32Exception(Marshal.GetLastPInvokeError(), "SetHandleInformation could not make a child end inheritable");
-                }
-            }
-
             var line = (commandLine + '\0').ToCharArray();
             fixed (char* linePointer = line)
             fixed (char* environmentPointer = environmentBlock)
             {
-                if (!CreateProcess(null, linePointer, 0, 0, inherit, flags, environmentPointer, workingDirectory, ref startup, out var info))
+                var lineAddress = (nint)linePointer;
+                var environmentAddress = (nint)environmentPointer;
+                // Last step before CreateProcess: the ends are inheritable for the CreateProcess call alone, under the BCL's lock.
+                return WithInheritableEnds(CreateProcessLock(), inheritable, () =>
                 {
-                    throw new Win32Exception(Marshal.GetLastPInvokeError(), $"Could not start {commandLine}");
-                }
-                return info;
+                    if (!CreateProcess(null, (char*)lineAddress, 0, 0, inherit, flags, (char*)environmentAddress, workingDirectory, ref startup, out var info))
+                    {
+                        throw new Win32Exception(Marshal.GetLastPInvokeError(), $"Could not start {commandLine}");
+                    }
+                    return info;
+                });
             }
         }
         finally
@@ -405,8 +467,9 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
     /// <summary>
     /// The anonymous pipes of the redirected streams, and stand-ins for the others. Every end is created
     /// non-inheritable; only the child's ends go in the handle list, and <see cref="CreateSuspended"/> makes just those
-    /// inheritable right before CreateProcess. That shortens the window in which a concurrent Process.Start could
-    /// inherit them to the CreateProcess call; it does not close it, since the BCL's process-creation lock is private.
+    /// inheritable right before CreateProcess, under the BCL's process-creation lock, and non-inheritable again right after.
+    /// That closes the window against a concurrent Process.Start; native code that calls CreateProcess with inheritance outside
+    /// the BCL can still inherit during the call, and so can anything when the lock field is missing on a later runtime.
     /// </summary>
     internal sealed class StdioPipes : IDisposable
     {
