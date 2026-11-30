@@ -77,6 +77,10 @@ jobs:
     - name: Test
       # Integration is left out: it uses real limits and real processes, and runs on demand (integration.yml).
       run: dotnet test src/Node.Lib.Tests -c $BUILD_CONF --no-build --filter "Category!=Integration" --logger "console;verbosity=detailed"
+    - name: Test exit waits
+      # ContainedProcessExitTests is Integration (a real short-lived child that ends by itself, never spins) but is cheap and
+      # covers the Unix ExitTask too, so CI runs this one class on both OSes.
+      run: dotnet test src/Node.Lib.Tests -c $BUILD_CONF --no-build --filter "FullyQualifiedName~ContainedProcessExitTests" --logger "console;verbosity=detailed"
     - name: Upload NuGet package
       if: runner.os == 'Linux'
       uses: actions/upload-artifact@v7

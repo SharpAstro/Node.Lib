@@ -54,8 +54,10 @@ public sealed class ContainedProcess : IDisposable
     public Process Process { get; }
 
     /// <summary>
-    /// Completes once, when the child exits (on every OS); never faults. It is the launch's one exit task, shared by
+    /// Completes once, when the child exits; never faults. It is the launch's one exit task, shared by
     /// every caller and by the stdout and stderr end decisions, so any number of waiters can await it safely.
+    /// On Windows it never completes if the process handle cannot be duplicated (a rare failure), so pair it with a
+    /// deadline or a token (<see cref="WaitForExitAsync(CancellationToken)"/>) rather than awaiting it unbounded.
     /// </summary>
     public Task Exited { get; }
 

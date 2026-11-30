@@ -569,6 +569,19 @@ public sealed class ContainedProcessTests
     }
 
     [Fact]
+    public void AdoptedExitedComesFromTheLaunch()
+    {
+        var os = new FakeOs(Windows());
+        using var running = new Process();
+        using var contained = ContainedProcess.Contain(running, new ProcessLimits(), os);
+
+        contained.Exited.ShouldBeSameAs(os.ExitSource.Task);
+        contained.Exited.IsCompleted.ShouldBeFalse();
+        os.ExitSource.SetResult();
+        contained.Exited.IsCompletedSuccessfully.ShouldBeTrue();
+    }
+
+    [Fact]
     public void ReleaseClearsDiesWithParentOnceAndDisposeLeavesTheGroupToTheLayer()
     {
         var os = new FakeOs(Windows());
@@ -871,7 +884,7 @@ public sealed class ContainedProcessTests
         public ContainmentLaunch Adopt(Process process, ContainmentPlan plan)
         {
             Adopted = true;
-            return new ContainmentLaunch { Process = process, Exit = new TaskCompletionSource().Task, Group = Group, Failures = Failures };
+            return new ContainmentLaunch { Process = process, Exit = ExitSource.Task, Group = Group, Failures = Failures };
         }
 
         public LimitOutcome Release(IDisposable? group)

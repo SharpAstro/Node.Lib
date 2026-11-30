@@ -26,13 +26,15 @@ public sealed class ContainedProcessExitTests
         {
             var token = TestContext.Current.CancellationToken;
             var waiters = Enumerable.Range(0, 32)
-                .Select(i => Task.Run(() => i % 2 == 0 ? contained.Exited : contained.WaitForExitAsync(token), token))
+                .Select(i => i % 2 == 0 ? contained.Exited : contained.WaitForExitAsync(token))
                 .ToArray();
 
             contained.StandardInput!.Close();
 
             await Task.WhenAll(waiters).WaitAsync(Deadline, token);
+            waiters.ShouldAllBe(w => w.IsCompletedSuccessfully);
             contained.Exited.IsCompletedSuccessfully.ShouldBeTrue();
+            contained.Process.HasExited.ShouldBeTrue();
         }
         finally
         {
