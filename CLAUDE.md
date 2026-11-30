@@ -7,8 +7,9 @@ Kestrel side (the socket host and `ListenOnNodeNetwork`, the local-only-aware TC
 `ContainedProcess` (same namespace, with `ProcessLimits`) starts a child under CPU, memory, background-priority and dies-with-parent
 limits and reports which held; it is to replace pilot's `KillOnCloseJob` and tianwen's `AscomHostJob` and workbench worker.
 
-Tests that need real limits or real processes carry `[Trait("Category", "Integration")]`; the CI test step leaves them out, and
-`.github/workflows/integration.yml` (workflow_dispatch only, ubuntu and windows) runs them on demand.
+Tests that need real limits or real processes carry `[Trait("Category", "Integration")]`; the CI test step leaves them out, except
+one class: `ContainedProcessExitTests` (a real short-lived child that ends by itself) has its own CI step, "Test exit waits",
+and runs on both OSes. `.github/workflows/integration.yml` (workflow_dispatch only, ubuntu and windows) runs all of them on demand.
 
 ## Build & test
 
