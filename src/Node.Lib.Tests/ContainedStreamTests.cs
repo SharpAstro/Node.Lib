@@ -46,10 +46,14 @@ public sealed class ContainedStreamTests
         /// <summary>Cancels that find no read yet are ignored (a CancelIoEx finds no I/O): the read has not started.</summary>
         public int IgnoreCancels;
 
+        /// <summary>Set when a blocking read has taken the pending result and is about to wait on it.</summary>
+        public readonly TaskCompletionSource SyncReadBlocked = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
         public override int Read(Span<byte> buffer)
         {
             // A blocking read: an event wait (never a spin) until data is given or a cancel fails it.
             var current = _next;
+            SyncReadBlocked.TrySetResult();
             var data = current.Task.GetAwaiter().GetResult();
             if (ReferenceEquals(_next, current))
             {
@@ -176,14 +180,10 @@ public sealed class ContainedStreamTests
     {
         var rig = MakeRig();
         var read = Task.Run(() => rig.Stream.Read(new byte[16], 0, 16), TestContext.Current.CancellationToken);
+        // The pipe signals once the read is blocked on it, so the exit is noted after the read has started: no wait, no poll.
+        await rig.Pipe.SyncReadBlocked.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
         rig.Decision.NoteExited();
-        // The pool thread may not have reached the pipe yet: each advance either arms the grace or repeats the cancel.
-        // Each wait is an event wait with a short deadline, never a spin.
-        for (var i = 0; i < 100 && !read.IsCompleted; i++)
-        {
-            rig.Time.Advance(StreamEndDecision.RetryInterval + Grace);
-            await Task.WhenAny(read, Task.Delay(20, TestContext.Current.CancellationToken));
-        }
+        rig.Time.Advance(Grace);
         (await read.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)).ShouldBe(0);
     }
 
@@ -227,8 +227,8 @@ public sealed class ContainedStreamTests
         rig.Time.Advance(Grace);
         rig.Decision.Ended.ShouldBeTrue();
         (await read).ShouldBe(0);
-        rig.Decision.ReadStarted();
-        rig.Decision.ReadCompleted(3);
+        rig.Pipe.Give(3);
+        (await StartRead(rig)).ShouldBe(3);
         rig.Decision.Ended.ShouldBeFalse("a writer is still writing");
     }
 }
