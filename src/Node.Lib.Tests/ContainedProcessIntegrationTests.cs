@@ -687,7 +687,8 @@ public sealed class ContainedProcessIntegrationTests
                 var outputRead = output.ReadToEndAsync(TestContext.Current.CancellationToken);
                 var read = error.ReadToEndAsync(TestContext.Current.CancellationToken);
                 // The clock starts at the child's exit, so the limit measures the EOF, not the child's start-up and run time.
-                await child.Process.WaitForExitAsync(TestContext.Current.CancellationToken).WaitAsync(Deadline, TestContext.Current.CancellationToken);
+                var exited = await Task.Run(() => child.Process.WaitForExit(Deadline), TestContext.Current.CancellationToken);
+                exited.ShouldBeTrue($"round {round}: the contained child never exited");
                 var clock = Stopwatch.StartNew();
                 var finished = await Task.WhenAny(read, Task.Delay(Deadline, TestContext.Current.CancellationToken));
                 finished.ShouldBe(read, $"round {round}: the read never ended");
