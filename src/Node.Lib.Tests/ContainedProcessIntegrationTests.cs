@@ -162,7 +162,7 @@ public sealed class ContainedProcessIntegrationTests
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         timeout.CancelAfter(Deadline);
-        await contained.Process.WaitForExitAsync(timeout.Token);
+        await contained.WaitForExitAsync(timeout.Token);
         return contained.Process.ExitCode;
     }
 
