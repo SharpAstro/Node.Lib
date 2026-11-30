@@ -229,7 +229,7 @@ public sealed class ContainedStreamTests
         rig.Time.Advance(Grace);
         rig.Decision.Ended.ShouldBeTrue();
         read.IsCompleted.ShouldBeFalse();
-        rig.Pipe.Give(3);
+        rig.Pipe.Give(1, 2, 3);
         (await read).ShouldBe(3);
         rig.Decision.Ended.ShouldBeFalse("a writer is still writing");
     }
