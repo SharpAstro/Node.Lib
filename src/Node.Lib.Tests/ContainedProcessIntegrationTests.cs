@@ -650,4 +650,64 @@ public sealed class ContainedProcessIntegrationTests
             KillQuietly(contained.Process);
         }
     }
+
+    [Fact]
+    public async Task ConcurrentStartsLeaveNoStdioEndOfTheContainedChildInAPlainProcess()
+    {
+        NeedWindows();
+        // A contained start races a plain Process.Start in this process. Were the contained child's stdio ends inheritable
+        // while the plain start runs, the sleeper would hold the stderr write end and the read would end only by NOD6's 2 s
+        // grace. With the ends inheritable only inside the BCL's creation lock, the child's exit is a real EOF, far below it.
+        var limit = StreamEndDecision.DefaultGrace / 2;
+        for (var round = 0; round < 10; round++)
+        {
+            using var barrier = new Barrier(2);
+            var contained = Task.Run(() =>
+            {
+                barrier.SignalAndWait(Deadline);
+                var start = Child("echo", "x");
+                start.RedirectStandardOutput = true;
+                start.RedirectStandardError = true;
+                return ContainedProcess.Start(start, new ProcessLimits { DiesWithParent = false });
+            }, TestContext.Current.CancellationToken);
+            var plain = Task.Run(() =>
+            {
+                barrier.SignalAndWait(Deadline);
+                return Process.Start(Child("sleep", "20"))!;
+            }, TestContext.Current.CancellationToken);
+
+            try
+            {
+                await Task.WhenAll(contained, plain).WaitAsync(Deadline, TestContext.Current.CancellationToken);
+                var child = contained.Result;
+                var sleeper = plain.Result;
+
+                using var error = new StreamReader(child.StandardError!);
+                using var output = new StreamReader(child.StandardOutput!);
+                var outputRead = output.ReadToEndAsync(TestContext.Current.CancellationToken);
+                var read = error.ReadToEndAsync(TestContext.Current.CancellationToken);
+                var clock = Stopwatch.StartNew();
+                var finished = await Task.WhenAny(read, Task.Delay(Deadline, TestContext.Current.CancellationToken));
+                finished.ShouldBe(read, $"round {round}: the read never ended");
+                clock.Elapsed.ShouldBeLessThan(limit, $"round {round}: stderr ended only after the grace, so the sleeper held a write end");
+                (await read).ShouldBe("");
+                (await outputRead).Trim().ShouldBe("x");
+                sleeper.HasExited.ShouldBeFalse($"round {round}: the sleeper must still be running when the read ends");
+            }
+            finally
+            {
+                // Each start may have succeeded even when the other failed or the wait timed out.
+                if (plain.IsCompletedSuccessfully)
+                {
+                    KillQuietly(plain.Result);
+                    plain.Result.Dispose();
+                }
+                if (contained.IsCompletedSuccessfully)
+                {
+                    KillQuietly(contained.Result.Process);
+                    contained.Result.Dispose();
+                }
+            }
+        }
+    }
 }
