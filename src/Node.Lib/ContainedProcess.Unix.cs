@@ -309,19 +309,19 @@ internal sealed class UnixContainmentOs : IContainmentOs
     public ContainmentLaunch Adopt(Process process, ContainmentPlan plan)
     {
         var failures = new Dictionary<ContainedLimit, string>();
+        var served = ServedLimit(plan);
         foreach (var step in plan.Steps)
         {
             switch (step.Kind)
             {
                 case ContainmentStepKind.SetNice:
-                    // On Unix .NET maps BelowNormal to nice 10, through setpriority.
-                    Try(failures, ContainedLimit.Background, "setpriority", () => process.PriorityClass = ProcessPriorityClass.BelowNormal);
+                    SetNice(process, (int)step.Value, step.Value >= 19 ? ContainedLimit.Idle : ContainedLimit.Background, failures);
                     break;
                 case ContainmentStepKind.SetIoIdle:
-                    RunTool(failures, ContainedLimit.Background, "ionice", "-c3", "-p", process.Id.ToString());
+                    RunTool(failures, served, "ionice", "-c3", "-p", process.Id.ToString());
                     break;
                 case ContainmentStepKind.SetDarwinBackground:
-                    RunTool(failures, ContainedLimit.Background, "taskpolicy", "-b", "-p", process.Id.ToString());
+                    RunTool(failures, served, "taskpolicy", "-b", "-p", process.Id.ToString());
                     break;
             }
         }
@@ -469,6 +469,44 @@ internal sealed class UnixContainmentOs : IContainmentOs
                 // The process is exiting: nothing can be reported, and the next group still has to be killed.
             }
         }
+    }
+
+    /// <summary>
+    /// Sets the nice the step asks (19 for Idle, 10 for Background) only when the current one is lower: a nice is never raised
+    /// (an unprivileged raise fails with EACCES). When the current nice cannot be read, it is set as before. .NET's Unix
+    /// mapping makes Idle nice 19 and BelowNormal nice 10.
+    /// </summary>
+    private void SetNice(Process process, int target, ContainedLimit limit, Dictionary<ContainedLimit, string> failures)
+    {
+        if (!NiceNeedsSetting(ReadNice(_tools, process.Id), target))
+        {
+            return;
+        }
+        Try(failures, limit, "setpriority", () => process.PriorityClass = target >= 19 ? ProcessPriorityClass.Idle : ProcessPriorityClass.BelowNormal);
+    }
+
+    /// <summary>The limit the ionice and taskpolicy steps serve: Idle when Idle was asked (it decides when both were), else Background.</summary>
+    internal static ContainedLimit ServedLimit(ContainmentPlan plan) =>
+        plan.Report.Of(ContainedLimit.Idle) is not null ? ContainedLimit.Idle : ContainedLimit.Background;
+
+    /// <summary>True unless the process is already at or above the asked nice; an unreadable nice is set, as before.</summary>
+    internal static bool NiceNeedsSetting(int? current, int target) => current is null || current < target;
+
+    /// <summary>
+    /// The exact nice of a process from /proc/pid/stat (field 19), or null when it cannot be read or parsed. The command
+    /// name (field 2) may hold spaces and parentheses, so the fields are split after the LAST ')'.
+    /// </summary>
+    internal static int? ReadNice(IUnixTools tools, int pid)
+    {
+        var stat = tools.ReadText($"/proc/{pid}/stat");
+        var close = stat?.LastIndexOf(')') ?? -1;
+        if (stat is null || close < 0)
+        {
+            return null;
+        }
+        // After ')' the fields start at field 3 (state), so field 19 (nice) is index 16.
+        var fields = stat[(close + 1)..].Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        return fields.Length > 16 && int.TryParse(fields[16], out var nice) ? nice : null;
     }
 
     private static void Try(Dictionary<ContainedLimit, string> failures, ContainedLimit limit, string call, Action action)

@@ -1000,6 +1000,45 @@ public sealed class ContainedProcessTests
         tools.Ran.Count.ShouldBe(2); // systemd-run and setpriv, once each
     }
 
+    [Fact]
+    public void TheNiceIsReadExactlyFromProcStatAfterTheLastParenthesis()
+    {
+        // Field 2 (the command name) holds spaces and a ')'; field 19 (nice) is the 17th after it.
+        var tools = new FakeTools { Texts = { ["/proc/42/stat"] = "42 (my (odd) name) S 1 42 42 0 -1 4194304 100 0 0 0 1 2 0 0 20 10 1 0 5000 1000 100 18446744073709551615" } };
+        UnixContainmentOs.ReadNice(tools, 42).ShouldBe(10);
+
+        tools.Texts["/proc/43/stat"] = "43 (x) S 1 43 43 0 -1 4194304 1 0 0 0 1 2 0 0 39 19 1 0 5000";
+        UnixContainmentOs.ReadNice(tools, 43).ShouldBe(19);
+    }
+
+    [Fact]
+    public void AnUnreadableOrShortStatReadsAsNull()
+    {
+        var tools = new FakeTools { Texts = { ["/proc/1/stat"] = "1 (init) S 1 2", ["/proc/2/stat"] = "no parenthesis here" } };
+        UnixContainmentOs.ReadNice(tools, 1).ShouldBeNull();
+        UnixContainmentOs.ReadNice(tools, 2).ShouldBeNull();
+        UnixContainmentOs.ReadNice(tools, 3).ShouldBeNull();
+    }
+
+    [Theory]
+    [InlineData(19, 10, false)] // already lower priority than asked: kept, never raised
+    [InlineData(10, 10, false)]
+    [InlineData(0, 19, true)]
+    [InlineData(10, 19, true)]
+    [InlineData(null, 19, true)] // unreadable: set as before
+    [InlineData(null, 10, true)]
+    public void ANiceIsSetOnlyWhenTheCurrentOneIsLower(int? current, int target, bool sets) =>
+        UnixContainmentOs.NiceNeedsSetting(current, target).ShouldBe(sets);
+
+    [Fact]
+    public void UnixStepsServeIdleWhenIdleWasAskedAndBackgroundOtherwise()
+    {
+        UnixContainmentOs.ServedLimit(Plan(new ProcessLimits { Idle = true }, Linux(), ContainmentMode.Contain)).ShouldBe(ContainedLimit.Idle);
+        UnixContainmentOs.ServedLimit(Plan(new ProcessLimits { Idle = true, Background = true }, Linux(), ContainmentMode.Contain)).ShouldBe(ContainedLimit.Idle);
+        UnixContainmentOs.ServedLimit(Plan(new ProcessLimits { Background = true }, Linux(), ContainmentMode.Contain)).ShouldBe(ContainedLimit.Background);
+        UnixContainmentOs.ServedLimit(Plan(new ProcessLimits { Idle = true }, Mac(), ContainmentMode.Contain)).ShouldBe(ContainedLimit.Idle);
+    }
+
     private sealed class FakeGroup : IDisposable
     {
         public bool Disposed { get; private set; }

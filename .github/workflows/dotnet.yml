@@ -32,6 +32,14 @@ env:
   # longer uses Process.WaitForExitAsync (one exit wait per launch), so its grace always arms.
   # Not included: Process.WaitForExitAsync on ContainedProcess.Process stays unsafe with other waiters (a BCL issue).
   # Behaviour change: none for existing APIs.
+  # 1.5: ProcessLimits.Idle and ContainedLimit.Idle (appended last), an idle priority beside Background: a Windows job
+  # priority-class limit (idle) with low memory priority, Linux nice 19 with the idle I/O class, macOS taskpolicy -b.
+  # Asked with Background, the lower class is planned once. Not included: SCHED_IDLE (chrt --idle), Windows I/O
+  # priority, a macOS test run (no runner).
+  # Behaviour change: Background no longer raises a process that is already lower (the Windows class and job limit, the
+  # Windows memory priority, a Linux contained process's nice); on Windows Background's class is read back and said
+  # NotApplied when a job above holds it higher. ContainedLimit gained a last member: an exhaustive switch over it in a
+  # consumer meets a new case.
   VERSION_REV: ${{ github.run_attempt }}
   VERSION_HASH: +${{ github.sha }}
   BUILD_CONF: Release
@@ -81,6 +89,10 @@ jobs:
       # ContainedProcessExitTests is Integration (a real short-lived child that ends by itself, never spins) but is cheap and
       # covers the Unix ExitTask too, so CI runs this one class on both OSes.
       run: dotnet test src/Node.Lib.Tests -c $BUILD_CONF --no-build --filter "FullyQualifiedName~ContainedProcessExitTests" --logger "console;verbosity=detailed"
+    - name: Test idle priority
+      # ContainedProcessIdleTests is Integration too (cheap read-backs of a real short-lived child that ends by itself),
+      # so CI runs it on both OSes; without this step its Linux half runs only in integration.yml.
+      run: dotnet test src/Node.Lib.Tests -c $BUILD_CONF --no-build --filter "FullyQualifiedName~ContainedProcessIdleTests" --logger "console;verbosity=detailed"
     - name: Upload NuGet package
       if: runner.os == 'Linux'
       uses: actions/upload-artifact@v7
