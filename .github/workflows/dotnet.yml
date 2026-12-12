@@ -93,6 +93,11 @@ jobs:
       # ContainedProcessIdleTests is Integration too (cheap read-backs of a real short-lived child that ends by itself),
       # so CI runs it on both OSes; without this step its Linux half runs only in integration.yml.
       run: dotnet test src/Node.Lib.Tests -c $BUILD_CONF --no-build --filter "FullyQualifiedName~ContainedProcessIdleTests" --logger "console;verbosity=detailed"
+    - name: Test detached processes
+      # DetachedProcessIntegrationTests is Integration too, and cheap enough for every push: each case starts a real short-lived
+      # TestChild that sleeps (never spins), reads a class or a file back and ends what it started in a finally, in a few seconds.
+      # Its cases are Windows only until the Unix leg lands, so on Linux this step has not run anything yet.
+      run: dotnet test src/Node.Lib.Tests -c $BUILD_CONF --no-build --filter "FullyQualifiedName~DetachedProcessIntegrationTests" --logger "console;verbosity=detailed"
     - name: Upload NuGet package
       if: runner.os == 'Linux'
       uses: actions/upload-artifact@v7

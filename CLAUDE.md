@@ -8,9 +8,10 @@ Kestrel side (the socket host and `ListenOnNodeNetwork`, the local-only-aware TC
 limits and reports which held; it is to replace pilot's `KillOnCloseJob` and tianwen's `AscomHostJob` and workbench worker.
 
 Tests that need real limits or real processes carry `[Trait("Category", "Integration")]`; the CI test step leaves them out, except
-two classes, each a real short-lived child that ends by itself and each with its own CI step on both OSes:
+three classes, each a real short-lived child that ends by itself and each with its own CI step on both OSes:
 `ContainedProcessExitTests` ("Test exit waits") and `ContainedProcessIdleTests` ("Test idle priority", read-backs of the idle class
-and nice). `.github/workflows/integration.yml` (workflow_dispatch only, ubuntu and windows) runs all of them on demand.
+and nice) and `DetachedProcessIntegrationTests` ("Test detached processes", a priority, a group and an output file on a real
+child; Windows cases only until the Unix side lands). `.github/workflows/integration.yml` (workflow_dispatch only, ubuntu and windows) runs all of them on demand.
 
 ## Build & test
 

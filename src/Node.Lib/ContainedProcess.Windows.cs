@@ -849,6 +849,7 @@ internal sealed partial class WindowsJob : IDisposable
     private const uint CpuRateWeightBased = 2;
     private const uint CpuRateHardCap = 4;
     private const uint BelowNormal = 0x00004000;
+    private const uint JobObjectTerminate = 0x0008;
 
     private nint _handle;
     private ExtendedLimits _limits;
@@ -857,9 +858,10 @@ internal sealed partial class WindowsJob : IDisposable
 
     public nint Handle => _handle;
 
-    public static WindowsJob? Create(out string? error)
+    /// <param name="name">A name other processes can open the job by (see <see cref="TryTerminateByName"/>), or null for an anonymous job.</param>
+    public static WindowsJob? Create(out string? error, string? name = null)
     {
-        var handle = WindowsContainmentOs.CreateJobObject(0, null);
+        var handle = WindowsContainmentOs.CreateJobObject(0, name);
         if (handle == 0)
         {
             error = $"CreateJobObjectW failed: {new Win32Exception(Marshal.GetLastPInvokeError()).Message}";
@@ -938,6 +940,24 @@ internal sealed partial class WindowsJob : IDisposable
         return (limits.Basic.LimitFlags, limits.JobMemoryLimit, limits.ProcessMemoryLimit, limits.Basic.PriorityClass);
     }
 
+    /// <summary>Ends every process in the job that <paramref name="name"/> names, from any process; false when there is no such job or it refuses.</summary>
+    public static bool TryTerminateByName(string name)
+    {
+        var handle = OpenJobObject(JobObjectTerminate, false, name);
+        if (handle == 0)
+        {
+            return false;
+        }
+        try
+        {
+            return TerminateJobObject(handle, 1);
+        }
+        finally
+        {
+            WindowsContainmentOs.CloseHandle(handle);
+        }
+    }
+
     public bool KillsOnClose => (QueryLimits().Flags & LimitKillOnJobClose) != 0;
 
     /// <summary>The CPU rate control, read back: its flags (enable, weight, hard cap) and value.</summary>
@@ -993,6 +1013,13 @@ internal sealed partial class WindowsJob : IDisposable
         public uint ControlFlags;
         public uint Value;
     }
+
+    [LibraryImport("kernel32.dll", EntryPoint = "OpenJobObjectW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial nint OpenJobObject(uint access, [MarshalAs(UnmanagedType.Bool)] bool inherit, string name);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool TerminateJobObject(nint job, uint exitCode);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
