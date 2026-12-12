@@ -11,6 +11,10 @@ using Node.Lib.Processes;
 //   env <NAME>        writes the variable's value, or <unset> when it is not set, exits
 //   echo <args...>    writes each argument on its own line, exits
 //   cat               copies stdin to stdout until stdin ends (a blocking read, not a poll), exits
+//   spawn <seconds>   starts a plain child in sleep mode (it inherits this process's job and priority), writes its own pid and the
+//                     child's on two lines, flushes, then sleeps <seconds> too
+//   both <out> <err>  writes <out> on one line to stdout and <err> on one line to stderr, exits
+//   end-group <name>  calls DetachedProcess.TryEndGroup(name); exits 0 when it ended a group, 1 when it did not
 return args switch
 {
     ["sleep", var seconds] => Sleep(int.Parse(seconds)),
@@ -21,6 +25,9 @@ return args switch
     ["env", var name] => Write(Environment.GetEnvironmentVariable(name) ?? "<unset>"),
     ["echo", .. var rest] => Write(rest),
     ["cat"] => Cat(),
+    ["spawn", var seconds] => Spawn(int.Parse(seconds)),
+    ["both", var output, var error] => Both(output, error),
+    ["end-group", var name] => EndGroup(name),
     _ => Usage(),
 };
 
@@ -77,6 +84,30 @@ static int Hold(int seconds)
     return 0;
 }
 
+static int Spawn(int seconds)
+{
+    var start = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, CreateNoWindow = true };
+    start.ArgumentList.Add("sleep");
+    start.ArgumentList.Add(seconds.ToString());
+    using var grandchild = Process.Start(start)!;
+    Console.Out.WriteLine(Environment.ProcessId);
+    Console.Out.WriteLine(grandchild.Id);
+    Console.Out.Flush();
+    Thread.Sleep(TimeSpan.FromSeconds(seconds));
+    return 0;
+}
+
+static int Both(string output, string error)
+{
+    Console.Out.WriteLine(output);
+    Console.Out.Flush();
+    Console.Error.WriteLine(error);
+    Console.Error.Flush();
+    return 0;
+}
+
+static int EndGroup(string name) => DetachedProcess.TryEndGroup(name) ? 0 : 1;
+
 static int Write(params string[] lines)
 {
     foreach (var line in lines)
@@ -96,6 +127,6 @@ static int Cat()
 
 static int Usage()
 {
-    Console.Error.WriteLine("usage: sleep <seconds> | alloc <MB> | parent <seconds> | hold <seconds> | cwd | env <NAME> | echo <args...> | cat");
+    Console.Error.WriteLine("usage: sleep <seconds> | alloc <MB> | parent <seconds> | hold <seconds> | cwd | env <NAME> | echo <args...> | cat | spawn <seconds> | both <out> <err> | end-group <name>");
     return 2;
 }
