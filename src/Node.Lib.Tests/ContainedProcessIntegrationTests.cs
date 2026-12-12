@@ -17,7 +17,10 @@ public sealed class ContainedProcessIntegrationTests
 {
     private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(30);
 
-    private static string TestChild => Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "Node.Lib.TestChild.exe" : "Node.Lib.TestChild");
+    private static string TestChild => RealChild.TestChild;
+    private static void NeedWindows() => RealChild.NeedWindows();
+    private static ProcessStartInfo Child(params string[] arguments) => RealChild.Child(arguments);
+    private static void KillQuietly(Process process) => RealChild.KillQuietly(process);
 
     private static ContainmentCapabilities UnixCapabilities() =>
         UnixProbe.Detect(new SystemUnixTools(), OperatingSystem.IsMacOS() ? ContainmentOsKind.MacOS : ContainmentOsKind.Linux, Environment.ProcessorCount);
@@ -105,24 +108,6 @@ public sealed class ContainedProcessIntegrationTests
         }
     }
 
-    private static void NeedWindows()
-    {
-        if (!OperatingSystem.IsWindows())
-        {
-            Assert.Skip("This case needs the Windows job object.");
-        }
-    }
-
-    private static ProcessStartInfo Child(params string[] arguments)
-    {
-        var start = new ProcessStartInfo(TestChild) { CreateNoWindow = true };
-        foreach (var argument in arguments)
-        {
-            start.ArgumentList.Add(argument);
-        }
-        return start;
-    }
-
     private static void NeedApplied(ContainedProcess contained, ContainedLimit limit)
     {
         var outcome = contained.Report.Of(limit);
@@ -167,21 +152,6 @@ public sealed class ContainedProcessIntegrationTests
     }
 
     /// <summary>Kills the child through its own handle, and only while it is still running: by id after it ended, the id may belong to another process.</summary>
-    private static void KillQuietly(Process process)
-    {
-        try
-        {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
-        {
-            // Already gone, or disposed by ContainedProcess.
-        }
-    }
-
     [Fact]
     public async Task TheChildDiesWithItsParent()
     {
