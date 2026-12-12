@@ -23,7 +23,6 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
     private const uint CreateNoWindowFlag = 0x08000000;
     private const int StartfUseStdHandles = 0x00000100;
     private const nint ProcThreadAttributeHandleList = 0x00020002;
-    private const uint BelowNormalPriorityClass = 0x00004000;
     private const int StdInputHandle = -10;
     private const int StdOutputHandle = -11;
     private const int StdErrorHandle = -12;
@@ -220,7 +219,15 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
         void Fail(ContainedLimit limit, string reason) => failures.TryAdd(limit, reason);
 
         var jobLimits = plan.Steps.Where(s => s.Kind is ContainmentStepKind.KillOnClose or ContainmentStepKind.CpuHardCap or ContainmentStepKind.CpuWeight
-            or ContainmentStepKind.JobMemoryLimit or ContainmentStepKind.PriorityBelowNormal).ToList();
+            or ContainmentStepKind.JobMemoryLimit or ContainmentStepKind.PriorityBelowNormal or ContainmentStepKind.PriorityIdle).ToList();
+
+        // The class asked: idle when Idle was (it decides when both were), below normal for Background alone. Never raised: the
+        // lower of the process's own class and the asked one is applied, so a child that inherited idle stays at idle.
+        var wantsIdle = plan.Steps.Any(s => s.Kind == ContainmentStepKind.PriorityIdle);
+        var wantsBelowNormal = plan.Steps.Any(s => s.Kind == ContainmentStepKind.PriorityBelowNormal);
+        uint? asked = wantsIdle ? WindowsPriorityClass.Idle : wantsBelowNormal ? WindowsPriorityClass.BelowNormal : null;
+        var priorityLimit = wantsIdle ? ContainedLimit.Idle : ContainedLimit.Background;
+        uint? applied = asked is { } want ? WindowsPriorityClass.Lower(GetPriorityClassOrNull(process), want) : null;
 
         if (plan.Steps.Any(s => s.Kind == ContainmentStepKind.CreateJob))
         {
@@ -236,11 +243,11 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
             else
             {
                 // The job's limits first, so the child is bound before it joins.
-                var extended = jobLimits.Where(s => s.Kind is ContainmentStepKind.KillOnClose or ContainmentStepKind.JobMemoryLimit or ContainmentStepKind.PriorityBelowNormal).ToList();
+                var extended = jobLimits.Where(s => s.Kind is ContainmentStepKind.KillOnClose or ContainmentStepKind.JobMemoryLimit or ContainmentStepKind.PriorityBelowNormal or ContainmentStepKind.PriorityIdle).ToList();
                 if (extended.Count > 0 && !job.SetLimits(
                         killOnClose: extended.Any(s => s.Kind == ContainmentStepKind.KillOnClose),
                         memoryBytes: extended.FirstOrDefault(s => s.Kind == ContainmentStepKind.JobMemoryLimit)?.Value,
-                        belowNormalPriority: extended.Any(s => s.Kind == ContainmentStepKind.PriorityBelowNormal),
+                        priorityClass: applied,
                         out var limitError))
                 {
                     foreach (var (limit, why) in ContainmentPlanner.JobFailures(extended.Select(s => s.Kind), limitError))
@@ -274,16 +281,22 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
             switch (step.Kind)
             {
                 case ContainmentStepKind.PriorityBelowNormal:
-                    if (!SetPriorityClass(process, BelowNormalPriorityClass))
+                case ContainmentStepKind.PriorityIdle:
+                    if (applied is { } direct && !SetPriorityClass(process, direct))
                     {
-                        Fail(ContainedLimit.Background, Why("SetPriorityClass"));
+                        Fail(ContainmentPlanner.LimitOf(step), Why("SetPriorityClass"));
                     }
                     break;
                 case ContainmentStepKind.MemoryPriorityLow:
+                    // Never raised: low is set only when the process is above it.
+                    if (ReadMemoryPriority(process) is { } currentMemory && currentMemory <= MemoryPriorityLow)
+                    {
+                        break;
+                    }
                     var memory = new MemoryPriorityInformation { MemoryPriority = MemoryPriorityLow };
                     if (!SetProcessInformation(process, ProcessMemoryPriority, ref memory, sizeof(uint)))
                     {
-                        Fail(ContainedLimit.Background, Why("SetProcessInformation(ProcessMemoryPriority)"));
+                        Fail(ContainmentPlanner.LimitOf(step), Why("SetProcessInformation(ProcessMemoryPriority)"));
                     }
                     break;
                 case ContainmentStepKind.EcoQos:
@@ -295,7 +308,20 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
                     break;
             }
         }
+
+        // Read back, so Applied is said only when the class held: a job above this one may hold it higher.
+        if (asked is { } target)
+        {
+            var read = GetPriorityClassOrNull(process);
+            if (!WindowsPriorityClass.Held(read, target))
+            {
+                var seen = read is { } r ? WindowsPriorityClass.Name(r) : "unreadable";
+                Fail(priorityLimit, $"the process is at the {seen} priority class, above the {WindowsPriorityClass.Name(target)} one asked; a job above this one probably holds the class");
+            }
+        }
     }
+
+    private static uint? GetPriorityClassOrNull(nint process) => GetPriorityClass(process) is var c and not 0 ? c : null;
 
     private static void RefuseUnsupported(ProcessStartInfo start)
     {
@@ -744,6 +770,9 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
     internal static partial bool CloseHandle(nint handle);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
+    private static partial uint GetPriorityClass(nint process);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool SetPriorityClass(nint process, uint priorityClass);
 
@@ -835,7 +864,7 @@ internal sealed partial class WindowsJob : IDisposable
         return new WindowsJob(handle);
     }
 
-    public bool SetLimits(bool killOnClose, long? memoryBytes, bool belowNormalPriority, out string error)
+    public bool SetLimits(bool killOnClose, long? memoryBytes, uint? priorityClass, out string error)
     {
         var limits = new ExtendedLimits();
         if (killOnClose)
@@ -849,10 +878,10 @@ internal sealed partial class WindowsJob : IDisposable
             limits.JobMemoryLimit = (nuint)bytes;
             limits.ProcessMemoryLimit = (nuint)bytes;
         }
-        if (belowNormalPriority)
+        if (priorityClass is { } wantedClass)
         {
             limits.Basic.LimitFlags |= LimitPriorityClass;
-            limits.Basic.PriorityClass = BelowNormal;
+            limits.Basic.PriorityClass = wantedClass;
         }
         return Set(limits, out error);
     }

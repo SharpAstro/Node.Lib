@@ -507,6 +507,46 @@ public sealed class ContainedProcessTests
         report.Of(ContainedLimit.CpuCap).ShouldBeNull();
     }
 
+    // Windows priority classes: never raised, read back
+
+    [Fact]
+    public void LowerKeepsIdleWhenBelowNormalIsAsked() => WindowsPriorityClass.Lower(0x40, 0x4000).ShouldBe(0x40u);
+
+    [Fact]
+    public void LowerLowersNormalToIdle() => WindowsPriorityClass.Lower(0x20, 0x40).ShouldBe(0x40u);
+
+    [Fact]
+    public void LowerLowersHighToBelowNormal() => WindowsPriorityClass.Lower(0x80, 0x4000).ShouldBe(0x4000u);
+
+    [Fact]
+    public void LowerKeepsAnEqualClass() => WindowsPriorityClass.Lower(0x4000, 0x4000).ShouldBe(0x4000u);
+
+    [Fact]
+    public void LowerNeverRaisesAnUnknownAskedClass() => WindowsPriorityClass.Lower(0x20, 0x1234).ShouldBe(0x20u);
+
+    [Fact]
+    public void LowerAppliesTheAskedClassWhenTheCurrentOneIsUnknownOrUnread()
+    {
+        WindowsPriorityClass.Lower(null, 0x40).ShouldBe(0x40u);
+        WindowsPriorityClass.Lower(0x1234, 0x40).ShouldBe(0x40u);
+    }
+
+    [Fact]
+    public void HeldIsTrueForTheAskedClassOrLower()
+    {
+        WindowsPriorityClass.Held(0x40, 0x40).ShouldBeTrue();
+        WindowsPriorityClass.Held(0x40, 0x4000).ShouldBeTrue();
+    }
+
+    [Fact]
+    public void HeldIsFalseForAReadBackAboveTheAskedClassOrNone()
+    {
+        WindowsPriorityClass.Held(0x20, 0x40).ShouldBeFalse();
+        WindowsPriorityClass.Held(0x20, 0x4000).ShouldBeFalse();
+        WindowsPriorityClass.Held(null, 0x40).ShouldBeFalse();
+        WindowsPriorityClass.Held(0x1234, 0x40).ShouldBeFalse();
+    }
+
     // Idle
 
     [Fact]
