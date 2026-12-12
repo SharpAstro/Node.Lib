@@ -30,6 +30,15 @@ public sealed record ProcessLimits
     /// <summary>Lower CPU, I/O and memory-page priority.</summary>
     public bool Background { get; init; }
 
+    /// <summary>
+    /// The lowest priority the OS has. It only lowers: a process already lower is left where it is. Windows: the idle priority
+    /// class through the job's priority-class limit (which holds under a parent job that limits the class, where a direct
+    /// SetPriorityClass does not) and low memory priority; I/O priority is not lowered. Linux: nice 19 and the idle I/O class
+    /// (ionice -c3). macOS: taskpolicy -b, its lowest policy, the same as <see cref="Background"/>. With Background asked too,
+    /// Idle decides the class.
+    /// </summary>
+    public bool Idle { get; init; }
+
     /// <summary>Prefer efficiency cores where the OS can say so.</summary>
     public bool EfficiencyCores { get; init; }
 
@@ -63,6 +72,9 @@ public enum ContainedLimit
     Background,
     EfficiencyCores,
     DiesWithParent,
+
+    /// <summary>Appended last, so no earlier member's value moves (consumers compile the values).</summary>
+    Idle,
 }
 
 /// <summary>What became of one asked limit.</summary>
@@ -99,7 +111,9 @@ public sealed record LimitOutcome
             ContainedLimit.MemoryMax => "memory ceiling",
             ContainedLimit.Background => "background priority",
             ContainedLimit.EfficiencyCores => "efficiency cores",
-            _ => "dies with parent",
+            ContainedLimit.DiesWithParent => "dies with parent",
+            ContainedLimit.Idle => "idle priority",
+            _ => Limit.ToString(),
         };
         var status = Status switch
         {
