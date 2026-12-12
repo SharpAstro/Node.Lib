@@ -26,6 +26,7 @@ internal static class RealChild
         return start;
     }
 
+    /// <summary>Kills the child through its own handle, and only while it is still running: by id after it ended, the id may belong to another process.</summary>
     internal static void KillQuietly(Process process)
     {
         try

@@ -186,10 +186,6 @@ internal static class ContainmentPlanner
     internal static IReadOnlyList<(ContainedLimit Limit, string Reason)> JobFailures(IEnumerable<ContainmentStepKind> steps, string reason) =>
         [.. steps.Where(k => k is not (ContainmentStepKind.PriorityBelowNormal or ContainmentStepKind.PriorityIdle)).Select(k => (LimitOf(k), reason)).DistinctBy(f => f.Item1)];
 
-    /// <summary>As the kinds overload, but a MemoryPriorityLow step is attributed by its Value (Idle when 1), so Windows and Unix say the same.</summary>
-    internal static IReadOnlyList<(ContainedLimit Limit, string Reason)> JobFailures(IEnumerable<ContainmentStep> steps, string reason) =>
-        [.. steps.Where(s => s.Kind is not (ContainmentStepKind.PriorityBelowNormal or ContainmentStepKind.PriorityIdle)).Select(s => (LimitOf(s), reason)).DistinctBy(f => f.Item1)];
-
     /// <summary>
     /// The limit a step belongs to. The kind alone says Background for MemoryPriorityLow; a step carries Idle in its Value
     /// (1), which is how a failure of the one memory-priority call is said on Idle when Idle was asked and on Background

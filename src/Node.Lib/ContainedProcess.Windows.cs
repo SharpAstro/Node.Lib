@@ -313,6 +313,11 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
         if (asked is { } target)
         {
             var read = GetPriorityClassOrNull(process);
+            if (wantsIdle && !WindowsPriorityClass.Held(read, WindowsPriorityClass.BelowNormal))
+            {
+                // Background asked beside Idle rides on the idle class, so it fails too when the class is above below normal.
+                Fail(ContainedLimit.Background, $"the process is at the {(read is { } b ? WindowsPriorityClass.Name(b) : "unreadable")} priority class, above the below normal one asked; a job above this one probably holds the class");
+            }
             if (!WindowsPriorityClass.Held(read, target))
             {
                 var seen = read is { } r ? WindowsPriorityClass.Name(r) : "unreadable";

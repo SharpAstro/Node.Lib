@@ -8,7 +8,8 @@ namespace Node.Lib.Tests;
 
 /// <summary>
 /// The idle class on a real system, with a real short-lived child (Node.Lib.TestChild sleeps, never spins, and ends by itself):
-/// the class is read back from the process, the job and the memory priority. Every child is killed in a finally.
+/// the class is read back from the process, the job and the memory priority (Windows) or nice and ionice (Linux). Every child is
+/// killed in a finally. There is no macOS case: no macOS runner exists, so taskpolicy -b is proved only through the fake.
 /// </summary>
 [Trait("Category", "Integration")]
 public sealed class ContainedProcessIdleTests
@@ -71,13 +72,107 @@ public sealed class ContainedProcessIdleTests
         using var running = Process.Start(RealChild.Child("sleep", "20"))!;
         try
         {
+            // At idle with no job of ours: Background's job would force below normal were the class not kept lower.
+            running.PriorityClass = ProcessPriorityClass.Idle;
+            using var contained = ContainedProcess.Contain(running, new ProcessLimits { Background = true });
+            running.Refresh();
+            running.PriorityClass.ShouldBe(ProcessPriorityClass.Idle, "a lower class is never raised to below normal");
+            contained.Report.Of(ContainedLimit.Background)!.Status.ShouldBe(LimitStatus.Applied);
+        }
+        finally
+        {
+            RealChild.KillQuietly(running);
+        }
+    }
+
+    private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(30);
+
+    private static ContainmentCapabilities UnixCapabilities() =>
+        UnixProbe.Detect(new SystemUnixTools(), ContainmentOsKind.Linux, Environment.ProcessorCount);
+
+    private static void NeedLinuxNice()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Skip("This case needs Linux (nice from /proc, setpriv).");
+        }
+        var capabilities = UnixCapabilities();
+        if (!capabilities.Setpriv || !capabilities.Nice)
+        {
+            Assert.Skip("setpriv and nice are not available here.");
+        }
+    }
+
+    private static async Task<int?> WaitForNiceAsync(Process process, int expected)
+    {
+        var tools = new SystemUnixTools();
+        var wait = Stopwatch.StartNew();
+        int? nice = UnixContainmentOs.ReadNice(tools, process.Id);
+        while (wait.Elapsed < Deadline && nice != expected)
+        {
+            await Task.Delay(50, TestContext.Current.CancellationToken);
+            nice = UnixContainmentOs.ReadNice(tools, process.Id);
+        }
+        return nice;
+    }
+
+    [Fact]
+    public async Task OnLinuxStartWithIdleIsNiceNineteenAndIdleIo()
+    {
+        NeedLinuxNice();
+        using var contained = ContainedProcess.Start(RealChild.Child("sleep", "20"), new ProcessLimits { Idle = true });
+        try
+        {
+            // Process.Start returns once setpriv has exec'd; nice and ionice exec a moment later.
+            (await WaitForNiceAsync(contained.Process, 19)).ShouldBe(19);
+            contained.Report.Of(ContainedLimit.Idle)!.Status.ShouldBe(LimitStatus.Applied);
+            if (UnixCapabilities().Ionice)
+            {
+                var pid = contained.Process.Id.ToString();
+                var wait = Stopwatch.StartNew();
+                while (wait.Elapsed < Deadline && !new SystemUnixTools().Run("ionice", "-p", pid).Output.Contains("idle", StringComparison.Ordinal))
+                {
+                    await Task.Delay(50, TestContext.Current.CancellationToken);
+                }
+                new SystemUnixTools().Run("ionice", "-p", pid).Output.ShouldContain("idle");
+            }
+        }
+        finally
+        {
+            RealChild.KillQuietly(contained.Process);
+        }
+    }
+
+    [Fact]
+    public async Task OnLinuxContainingARunningChildWithIdleReadsNineteen()
+    {
+        NeedLinuxNice();
+        using var running = Process.Start(RealChild.Child("sleep", "20"))!;
+        try
+        {
+            using var contained = ContainedProcess.Contain(running, new ProcessLimits { Idle = true });
+            (await WaitForNiceAsync(running, 19)).ShouldBe(19);
+            contained.Report.Of(ContainedLimit.Idle)!.Status.ShouldBe(LimitStatus.Applied);
+        }
+        finally
+        {
+            RealChild.KillQuietly(running);
+        }
+    }
+
+    [Fact]
+    public async Task OnLinuxBackgroundAskedOfAChildAtNineteenKeepsItAndSaysApplied()
+    {
+        NeedLinuxNice();
+        using var running = Process.Start(RealChild.Child("sleep", "20"))!;
+        try
+        {
             using var first = ContainedProcess.Contain(running, new ProcessLimits { Idle = true });
-            NeedApplied(first, ContainedLimit.Idle);
+            (await WaitForNiceAsync(running, 19)).ShouldBe(19);
 
             using var again = Process.GetProcessById(running.Id);
             using var second = ContainedProcess.Contain(again, new ProcessLimits { Background = true });
-            again.Refresh();
-            again.PriorityClass.ShouldBe(ProcessPriorityClass.Idle, "a lower class is never raised to below normal");
+            UnixContainmentOs.ReadNice(new SystemUnixTools(), running.Id).ShouldBe(19, "a nice is never raised to 10");
             second.Report.Of(ContainedLimit.Background)!.Status.ShouldBe(LimitStatus.Applied);
         }
         finally
