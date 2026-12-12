@@ -71,7 +71,8 @@ internal enum ContainmentStepKind
     CpuWeight,         // Value: 1..9 (the job object's weight scale)
     JobMemoryLimit,    // Value: bytes
     PriorityBelowNormal,
-    MemoryPriorityLow,
+    PriorityIdle,
+    MemoryPriorityLow, // Value: 1 when Idle was asked (a failure is said on Idle), 0 when only Background was
     EcoQos,
 
     // A running process on Unix.
@@ -183,7 +184,19 @@ internal static class ContainmentPlanner
     /// SetPriorityClass and memory-priority calls, which hold even when the job (or a nested one) is refused.
     /// </summary>
     internal static IReadOnlyList<(ContainedLimit Limit, string Reason)> JobFailures(IEnumerable<ContainmentStepKind> steps, string reason) =>
-        [.. steps.Where(k => k != ContainmentStepKind.PriorityBelowNormal).Select(k => (LimitOf(k), reason)).DistinctBy(f => f.Item1)];
+        [.. steps.Where(k => k is not (ContainmentStepKind.PriorityBelowNormal or ContainmentStepKind.PriorityIdle)).Select(k => (LimitOf(k), reason)).DistinctBy(f => f.Item1)];
+
+    /// <summary>As the kinds overload, but a MemoryPriorityLow step is attributed by its Value (Idle when 1), so Windows and Unix say the same.</summary>
+    internal static IReadOnlyList<(ContainedLimit Limit, string Reason)> JobFailures(IEnumerable<ContainmentStep> steps, string reason) =>
+        [.. steps.Where(s => s.Kind is not (ContainmentStepKind.PriorityBelowNormal or ContainmentStepKind.PriorityIdle)).Select(s => (LimitOf(s), reason)).DistinctBy(f => f.Item1)];
+
+    /// <summary>
+    /// The limit a step belongs to. The kind alone says Background for MemoryPriorityLow; a step carries Idle in its Value
+    /// (1), which is how a failure of the one memory-priority call is said on Idle when Idle was asked and on Background
+    /// when only Background was.
+    /// </summary>
+    internal static ContainedLimit LimitOf(ContainmentStep step) =>
+        step.Kind == ContainmentStepKind.MemoryPriorityLow && step.Value == 1 ? ContainedLimit.Idle : LimitOf(step.Kind);
 
     internal static ContainedLimit LimitOf(ContainmentStepKind kind) => kind switch
     {
@@ -192,6 +205,7 @@ internal static class ContainmentPlanner
         ContainmentStepKind.CpuWeight => ContainedLimit.CpuWeight,
         ContainmentStepKind.JobMemoryLimit => ContainedLimit.MemoryMax,
         ContainmentStepKind.PriorityBelowNormal or ContainmentStepKind.MemoryPriorityLow => ContainedLimit.Background,
+        ContainmentStepKind.PriorityIdle => ContainedLimit.Idle,
         _ => ContainedLimit.EfficiencyCores,
     };
 
@@ -209,7 +223,7 @@ internal sealed class WindowsContainmentPlanner : IContainmentPlanner
     {
         var steps = new List<ContainmentStep>();
         var outcomes = new List<LimitOutcome>();
-        var wantsJob = limits.CpuCapPercent is not null || limits.CpuWeight is not null || limits.MemoryMaxBytes is not null || limits.DiesWithParent;
+        var wantsJob = limits.CpuCapPercent is not null || limits.CpuWeight is not null || limits.MemoryMaxBytes is not null || limits.DiesWithParent || limits.Idle;
         var job = wantsJob && caps.JobObject;
         var noJob = caps.JobObjectReason ?? "a job object could not be created or joined here";
 
@@ -271,11 +285,27 @@ internal sealed class WindowsContainmentPlanner : IContainmentPlanner
             }
         }
 
+        // Idle decides the class when both are asked: one priority step and one memory-priority step.
+        if (limits.Idle)
+        {
+            steps.Add(new ContainmentStep(ContainmentStepKind.PriorityIdle, 0));
+            steps.Add(new ContainmentStep(ContainmentStepKind.MemoryPriorityLow, 1));
+            outcomes.Add(LimitOutcome.Applied(ContainedLimit.Idle, job
+                ? "idle priority class through the job's priority limit, and low memory priority; I/O priority is not lowered"
+                : "idle priority class by a direct call, and low memory priority; there is no job, so a parent job holding the class may keep it higher; I/O priority is not lowered"));
+        }
         if (limits.Background)
         {
-            steps.Add(new ContainmentStep(ContainmentStepKind.PriorityBelowNormal, 0));
-            steps.Add(new ContainmentStep(ContainmentStepKind.MemoryPriorityLow, 0));
-            outcomes.Add(LimitOutcome.Applied(ContainedLimit.Background, "below normal priority class and low memory priority; I/O priority is not lowered"));
+            if (limits.Idle)
+            {
+                outcomes.Add(LimitOutcome.Applied(ContainedLimit.Background, "Idle was asked too, and its lower class holds"));
+            }
+            else
+            {
+                steps.Add(new ContainmentStep(ContainmentStepKind.PriorityBelowNormal, 0));
+                steps.Add(new ContainmentStep(ContainmentStepKind.MemoryPriorityLow, 0));
+                outcomes.Add(LimitOutcome.Applied(ContainedLimit.Background, "below normal priority class and low memory priority; I/O priority is not lowered"));
+            }
         }
 
         if (limits.EfficiencyCores)
@@ -403,17 +433,29 @@ internal sealed class LinuxContainmentPlanner : IContainmentPlanner
             }
         }
 
-        if (limits.Background)
+        // Idle is nice 19 and the idle I/O class; Background is nice 10 and the same I/O class. Asked together: one nice (19), one ionice.
+        // SCHED_IDLE (chrt --idle) is not used; it may be a later addition.
+        if (limits.Background || limits.Idle)
         {
+            var niceValue = limits.Idle ? 19 : 10;
+            var detail = caps.Ionice ? $"nice {niceValue} and idle I/O class" : $"nice {niceValue} only; ionice is not installed, so I/O priority is unchanged";
+            var detailed = start ? detail : detail + " (set on a running process: its main thread only, other threads keep their priority)";
             if (!caps.Nice)
             {
-                outcomes.Add(LimitOutcome.NotAvailable(ContainedLimit.Background, "nice is not installed"));
+                if (limits.Idle)
+                {
+                    outcomes.Add(LimitOutcome.NotAvailable(ContainedLimit.Idle, "nice is not installed"));
+                }
+                if (limits.Background)
+                {
+                    outcomes.Add(LimitOutcome.NotAvailable(ContainedLimit.Background, "nice is not installed"));
+                }
             }
             else
             {
                 if (start)
                 {
-                    wrapper.AddRange(["nice", "-n", "10"]);
+                    wrapper.AddRange(["nice", "-n", niceValue.ToString()]);
                     if (caps.Ionice)
                     {
                         wrapper.AddRange(["ionice", "-c3"]);
@@ -421,14 +463,20 @@ internal sealed class LinuxContainmentPlanner : IContainmentPlanner
                 }
                 else
                 {
-                    steps.Add(new ContainmentStep(ContainmentStepKind.SetNice, 10));
+                    steps.Add(new ContainmentStep(ContainmentStepKind.SetNice, niceValue));
                     if (caps.Ionice)
                     {
                         steps.Add(new ContainmentStep(ContainmentStepKind.SetIoIdle, 0));
                     }
                 }
-                var detail = caps.Ionice ? "nice 10 and idle I/O class" : "nice 10 only; ionice is not installed, so I/O priority is unchanged";
-                outcomes.Add(LimitOutcome.Applied(ContainedLimit.Background, start ? detail : detail + " (set on a running process: its main thread only, other threads keep their priority)"));
+                if (limits.Idle)
+                {
+                    outcomes.Add(LimitOutcome.Applied(ContainedLimit.Idle, detailed));
+                }
+                if (limits.Background)
+                {
+                    outcomes.Add(LimitOutcome.Applied(ContainedLimit.Background, limits.Idle ? "Idle was asked too, and its lower class holds: " + detailed : detailed));
+                }
             }
         }
 
@@ -471,21 +519,34 @@ internal sealed class MacContainmentPlanner : IContainmentPlanner
             outcomes.Add(LimitOutcome.NotAvailable(ContainedLimit.MemoryMax, NoCaps));
         }
 
-        if (limits.Background)
+        // taskpolicy -b is the lowest policy macOS has, so Idle and Background are the same call, planned once.
+        if (limits.Background || limits.Idle)
         {
-            if (mode == ContainmentMode.Start && caps.Taskpolicy)
+            LimitOutcome Outcome(ContainedLimit limit, string reason, bool ok) =>
+                ok ? LimitOutcome.Applied(limit, reason) : LimitOutcome.NotAvailable(limit, reason);
+            var start = mode == ContainmentMode.Start;
+            var ok = !start || caps.Taskpolicy;
+            if (ok)
             {
-                wrapper.AddRange(["taskpolicy", "-b"]);
-                outcomes.Add(LimitOutcome.Applied(ContainedLimit.Background, "taskpolicy -b: lower CPU, I/O and memory priority"));
+                if (start)
+                {
+                    wrapper.AddRange(["taskpolicy", "-b"]);
+                }
+                else
+                {
+                    steps.Add(new ContainmentStep(ContainmentStepKind.SetDarwinBackground, 0));
+                }
             }
-            else if (mode == ContainmentMode.Contain)
+            if (limits.Idle)
             {
-                steps.Add(new ContainmentStep(ContainmentStepKind.SetDarwinBackground, 0));
-                outcomes.Add(LimitOutcome.Applied(ContainedLimit.Background, "taskpolicy -b on the running process"));
+                outcomes.Add(Outcome(ContainedLimit.Idle, ok ? "taskpolicy -b, macOS's lowest policy (the same as Background)" : "taskpolicy is not installed", ok));
             }
-            else
+            if (limits.Background)
             {
-                outcomes.Add(LimitOutcome.NotAvailable(ContainedLimit.Background, "taskpolicy is not installed"));
+                var reason = !ok ? "taskpolicy is not installed"
+                    : limits.Idle ? "taskpolicy -b, once, for Idle too"
+                    : start ? "taskpolicy -b: lower CPU, I/O and memory priority" : "taskpolicy -b on the running process";
+                outcomes.Add(Outcome(ContainedLimit.Background, reason, ok));
             }
         }
 

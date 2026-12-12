@@ -507,6 +507,110 @@ public sealed class ContainedProcessTests
         report.Of(ContainedLimit.CpuCap).ShouldBeNull();
     }
 
+    // Idle
+
+    [Fact]
+    public void WindowsIdleAloneWithoutDiesWithParentStillMakesAJobAndPlansTheIdleClass()
+    {
+        var plan = Plan(new ProcessLimits { Idle = true, DiesWithParent = false }, Windows());
+
+        plan.Steps.Select(s => s.Kind).ShouldBe([ContainmentStepKind.CreateJob, ContainmentStepKind.PriorityIdle, ContainmentStepKind.MemoryPriorityLow]);
+        plan.Report.Of(ContainedLimit.Idle)!.Status.ShouldBe(LimitStatus.Applied);
+        plan.Report.Of(ContainedLimit.Idle)!.Reason!.ShouldContain("job's priority limit");
+        ContainmentPlanner.LimitOf(plan.Steps.Single(s => s.Kind == ContainmentStepKind.MemoryPriorityLow)).ShouldBe(ContainedLimit.Idle);
+    }
+
+    [Fact]
+    public void WindowsIdleWithBackgroundPlansOnePriorityStepAndReportsBothApplied()
+    {
+        var plan = Plan(new ProcessLimits { Idle = true, Background = true, DiesWithParent = false }, Windows());
+
+        plan.Steps.Count(s => s.Kind is ContainmentStepKind.PriorityIdle or ContainmentStepKind.PriorityBelowNormal).ShouldBe(1);
+        plan.Steps.ShouldContain(s => s.Kind == ContainmentStepKind.PriorityIdle);
+        plan.Steps.Count(s => s.Kind == ContainmentStepKind.MemoryPriorityLow).ShouldBe(1);
+        plan.Report.Of(ContainedLimit.Idle)!.Status.ShouldBe(LimitStatus.Applied);
+        var background = plan.Report.Of(ContainedLimit.Background)!;
+        background.Status.ShouldBe(LimitStatus.Applied);
+        background.Reason!.ShouldContain("Idle was asked too");
+        plan.Report.Outcomes.Select(o => o.Limit).ShouldBe([ContainedLimit.Background, ContainedLimit.Idle]);
+    }
+
+    [Fact]
+    public void WindowsIdleWithoutAJobPlansTheDirectCallAndSaysAParentJobMayKeepItHigher()
+    {
+        var plan = Plan(new ProcessLimits { Idle = true, DiesWithParent = false }, Windows(job: false, why: "nested job refused"));
+
+        plan.Steps.Select(s => s.Kind).ShouldBe([ContainmentStepKind.PriorityIdle, ContainmentStepKind.MemoryPriorityLow]);
+        plan.Report.Of(ContainedLimit.Idle)!.Status.ShouldBe(LimitStatus.Applied);
+        plan.Report.Of(ContainedLimit.Idle)!.Reason!.ShouldContain("parent job");
+    }
+
+    [Fact]
+    public void AMemoryPriorityStepIsSaidOnBackgroundWhenOnlyBackgroundWasAsked()
+    {
+        var plan = Plan(new ProcessLimits { Background = true, DiesWithParent = false }, Windows());
+        ContainmentPlanner.LimitOf(plan.Steps.Single(s => s.Kind == ContainmentStepKind.MemoryPriorityLow)).ShouldBe(ContainedLimit.Background);
+    }
+
+    [Fact]
+    public void ARefusedJobLeavesPriorityIdleOutOfItsFailures()
+    {
+        var failed = ContainmentPlanner.JobFailures(
+            [ContainmentStepKind.KillOnClose, ContainmentStepKind.PriorityIdle, ContainmentStepKind.PriorityBelowNormal], "nested job refused");
+
+        failed.Select(f => f.Limit).ShouldBe([ContainedLimit.DiesWithParent]);
+        ContainmentPlanner.LimitOf(ContainmentStepKind.PriorityIdle).ShouldBe(ContainedLimit.Idle);
+    }
+
+    [Fact]
+    public void LinuxIdleStartPutsNiceNineteenAndOneIoniceInTheWrapperAlsoWithBackground()
+    {
+        var idle = Plan(new ProcessLimits { Idle = true, DiesWithParent = false }, Linux());
+        idle.Wrapper.ShouldBe(["nice", "-n", "19", "ionice", "-c3"]);
+        idle.Report.Of(ContainedLimit.Idle)!.Reason!.ShouldContain("nice 19 and idle I/O class");
+
+        var both = Plan(new ProcessLimits { Idle = true, Background = true, DiesWithParent = false }, Linux());
+        both.Wrapper.ShouldBe(["nice", "-n", "19", "ionice", "-c3"]);
+        both.Report.Of(ContainedLimit.Background)!.Status.ShouldBe(LimitStatus.Applied);
+        both.Report.Of(ContainedLimit.Idle)!.Status.ShouldBe(LimitStatus.Applied);
+
+        Plan(new ProcessLimits { Idle = true, DiesWithParent = false }, Linux(ionice: false)).Report.Of(ContainedLimit.Idle)!.Reason!.ShouldContain("ionice is not installed");
+        Plan(new ProcessLimits { Idle = true, DiesWithParent = false }, Linux(nice: false)).Report.Of(ContainedLimit.Idle)!.Status.ShouldBe(LimitStatus.NotAvailable);
+    }
+
+    [Fact]
+    public void LinuxIdleContainPlansNiceNineteenAndBackgroundAloneKeepsTen()
+    {
+        var plan = Plan(new ProcessLimits { Idle = true, Background = true, DiesWithParent = false }, Linux(), ContainmentMode.Contain);
+        plan.Steps.ShouldBe([new ContainmentStep(ContainmentStepKind.SetNice, 19), new ContainmentStep(ContainmentStepKind.SetIoIdle, 0)]);
+        plan.Report.Of(ContainedLimit.Idle)!.Reason!.ShouldContain("main thread only");
+
+        Plan(new ProcessLimits { Background = true, DiesWithParent = false }, Linux(), ContainmentMode.Contain)
+            .Steps.First().ShouldBe(new ContainmentStep(ContainmentStepKind.SetNice, 10));
+    }
+
+    [Fact]
+    public void MacOsIdlePlansTaskpolicyOnceForStartAndContain()
+    {
+        var start = Plan(new ProcessLimits { Idle = true, Background = true, DiesWithParent = false }, Mac());
+        start.Wrapper.ShouldBe(["taskpolicy", "-b"]);
+        start.Report.Of(ContainedLimit.Idle)!.Reason!.ShouldBe("taskpolicy -b, macOS's lowest policy (the same as Background)");
+        start.Report.Of(ContainedLimit.Background)!.Status.ShouldBe(LimitStatus.Applied);
+
+        var contain = Plan(new ProcessLimits { Idle = true, Background = true, DiesWithParent = false }, Mac(), ContainmentMode.Contain);
+        contain.Steps.Select(s => s.Kind).ShouldBe([ContainmentStepKind.SetDarwinBackground]);
+
+        Plan(new ProcessLimits { Idle = true, DiesWithParent = false }, Mac(taskpolicy: false)).Report.Of(ContainedLimit.Idle)!.Status.ShouldBe(LimitStatus.NotAvailable);
+    }
+
+    [Fact]
+    public void TheReportNamesIdleAndKeepsDiesWithParentItsOwnName()
+    {
+        LimitOutcome.Applied(ContainedLimit.Idle).ToString().ShouldBe("idle priority: applied");
+        LimitOutcome.Applied(ContainedLimit.DiesWithParent).ToString().ShouldBe("dies with parent: applied");
+        ((int)ContainedLimit.Idle).ShouldBeGreaterThan((int)ContainedLimit.DiesWithParent);
+    }
+
     // The public flow through a fake OS layer
 
     [Fact]
