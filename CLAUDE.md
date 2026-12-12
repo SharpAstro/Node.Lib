@@ -26,7 +26,7 @@ Tests are xunit.v3 with Shouldly. Package versions are central (`Directory.Packa
 
 `VersionMajorMinor` in the repo-root `Directory.Build.props` is the one place `MAJOR.MINOR` is written; CI reads it
 back and appends the run number. Minor for an addition, major for a breaking change. **Merging to `main` publishes**
-both packages to nuget.org (the `NUGET_API_KEY` org secret).
+both packages to nuget.org, through trusted publishing (nuget.org's policy for this repo and `dotnet.yml`).
 
 ## Consumers
 
