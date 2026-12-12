@@ -1039,6 +1039,67 @@ public sealed class ContainedProcessTests
         UnixContainmentOs.ServedLimit(Plan(new ProcessLimits { Idle = true }, Mac(), ContainmentMode.Contain)).ShouldBe(ContainedLimit.Idle);
     }
 
+    [Fact]
+    public void ANiceStepServesIdleAtNineteenAndBackgroundAtTen()
+    {
+        var idle = Plan(new ProcessLimits { Idle = true, DiesWithParent = false }, Linux(), ContainmentMode.Contain).Steps.Single(s => s.Kind == ContainmentStepKind.SetNice);
+        idle.Value.ShouldBe(19L);
+        UnixContainmentOs.NiceLimit(idle).ShouldBe(ContainedLimit.Idle);
+
+        var background = Plan(new ProcessLimits { Background = true, DiesWithParent = false }, Linux(), ContainmentMode.Contain).Steps.Single(s => s.Kind == ContainmentStepKind.SetNice);
+        background.Value.ShouldBe(10L);
+        UnixContainmentOs.NiceLimit(background).ShouldBe(ContainedLimit.Background);
+    }
+
+    // Adopt runs against this test's own process, held at nice 19 by the fake /proc so SetNice takes its never-raise branch
+    // and makes no setpriority call; DiesWithParent is off so no kill-on-exit is registered for it. Only the fake tools run.
+    [Theory]
+    [InlineData(true, false, ContainedLimit.Idle)]
+    [InlineData(true, true, ContainedLimit.Idle)]
+    [InlineData(false, true, ContainedLimit.Background)]
+    public void AFailedIoniceIsSaidOnTheLimitItServes(bool idle, bool background, ContainedLimit expected)
+    {
+        using var self = Process.GetCurrentProcess();
+        var tools = SelfAtNiceNineteen(self.Id);
+        tools.Results[$"ionice -c3 -p {self.Id}"] = new ToolResult(true, 1, "ionice: Operation not permitted");
+        var plan = Plan(new ProcessLimits { Idle = idle, Background = background, DiesWithParent = false }, Linux(), ContainmentMode.Contain);
+
+        var launch = new UnixContainmentOs(tools, ContainmentOsKind.Linux).Adopt(self, plan);
+
+        tools.Ran.ShouldContain($"ionice -c3 -p {self.Id}");
+        launch.Failures.Keys.ShouldBe([expected]);
+        launch.Failures[expected].ShouldContain("ionice failed");
+    }
+
+    [Fact]
+    public void ASucceedingIoniceLeavesNoFailure()
+    {
+        using var self = Process.GetCurrentProcess();
+        var tools = SelfAtNiceNineteen(self.Id);
+        tools.Results[$"ionice -c3 -p {self.Id}"] = new ToolResult(true, 0, "");
+        var plan = Plan(new ProcessLimits { Idle = true, Background = true, DiesWithParent = false }, Linux(), ContainmentMode.Contain);
+
+        new UnixContainmentOs(tools, ContainmentOsKind.Linux).Adopt(self, plan).Failures.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData(true, ContainedLimit.Idle)]
+    [InlineData(false, ContainedLimit.Background)]
+    public void AFailedTaskpolicyIsSaidOnTheLimitItServes(bool idle, ContainedLimit expected)
+    {
+        using var self = Process.GetCurrentProcess();
+        var tools = new FakeTools { Results = { [$"taskpolicy -b -p {self.Id}"] = new ToolResult(true, 1, "taskpolicy: denied") } };
+        var plan = Plan(new ProcessLimits { Idle = idle, Background = !idle, DiesWithParent = false }, Mac(), ContainmentMode.Contain);
+
+        var launch = new UnixContainmentOs(tools, ContainmentOsKind.MacOS).Adopt(self, plan);
+
+        tools.Ran.ShouldContain($"taskpolicy -b -p {self.Id}");
+        launch.Failures.Keys.ShouldBe([expected]);
+    }
+
+    private static FakeTools SelfAtNiceNineteen(int pid) =>
+        new() { Texts = { [$"/proc/{pid}/stat"] = $"{pid} (testhost) S 1 {pid} {pid} 0 -1 4194304 1 0 0 0 1 2 0 0 39 19 1 0 5000" } };
+
     private sealed class FakeGroup : IDisposable
     {
         public bool Disposed { get; private set; }

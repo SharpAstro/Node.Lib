@@ -315,7 +315,7 @@ internal sealed class UnixContainmentOs : IContainmentOs
             switch (step.Kind)
             {
                 case ContainmentStepKind.SetNice:
-                    SetNice(process, (int)step.Value, step.Value >= 19 ? ContainedLimit.Idle : ContainedLimit.Background, failures);
+                    SetNice(process, (int)step.Value, NiceLimit(step), failures);
                     break;
                 case ContainmentStepKind.SetIoIdle:
                     RunTool(failures, served, "ionice", "-c3", "-p", process.Id.ToString());
@@ -488,6 +488,9 @@ internal sealed class UnixContainmentOs : IContainmentOs
     /// <summary>The limit the ionice and taskpolicy steps serve: Idle when Idle was asked (it decides when both were), else Background.</summary>
     internal static ContainedLimit ServedLimit(ContainmentPlan plan) =>
         plan.Report.Of(ContainedLimit.Idle) is not null ? ContainedLimit.Idle : ContainedLimit.Background;
+
+    /// <summary>The limit a SetNice step serves: Idle for nice 19, Background for the lighter nice 10.</summary>
+    internal static ContainedLimit NiceLimit(ContainmentStep step) => step.Value >= 19 ? ContainedLimit.Idle : ContainedLimit.Background;
 
     /// <summary>True unless the process is already at or above the asked nice; an unreadable nice is set, as before.</summary>
     internal static bool NiceNeedsSetting(int? current, int target) => current is null || current < target;
