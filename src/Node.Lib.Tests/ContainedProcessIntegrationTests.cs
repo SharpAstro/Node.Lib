@@ -151,7 +151,6 @@ public sealed class ContainedProcessIntegrationTests
         return contained.Process.ExitCode;
     }
 
-    /// <summary>Kills the child through its own handle, and only while it is still running: by id after it ended, the id may belong to another process.</summary>
     [Fact]
     public async Task TheChildDiesWithItsParent()
     {
