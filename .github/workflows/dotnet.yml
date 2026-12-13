@@ -40,6 +40,15 @@ env:
   # Windows memory priority, a Linux contained process's nice); on Windows Background's class is read back and said
   # NotApplied when a job above holds it higher. ContainedLimit gained a last member: an exhaustive switch over it in a
   # consumer meets a new case.
+  # 1.6: DetachedProcess.Start takes DetachedOptions (a priority, Idle or BelowNormal, held on the whole tree and never raising
+  # one already lower; a group name; an output file), says what held in a DetachedReport, hands out the started Process, and
+  # DetachedProcess.TryEndGroup ends a named group from any process. On Linux the command runs under setsid, in a transient
+  # systemd user scope named after the group when one is asked and works, with nice and ionice for the priority; on macOS the
+  # priority is taskpolicy -b. ProcessIoAccounting (Node.Lib.Processes) watches a running process: on Windows an anonymous nested
+  # job read for its OtherTransferCount, elsewhere it says unavailable.
+  # Not included: no macOS runner, so taskpolicy -b and the macOS argv are proved only through the fake; no group on macOS; no
+  # SCHED_IDLE; Windows I/O priority is not lowered; the Linux scope needs a systemd user manager and says so when there is none.
+  # Behaviour change: none for existing APIs (the 4-argument Start starts as before).
   VERSION_REV: ${{ github.run_attempt }}
   VERSION_HASH: +${{ github.sha }}
   BUILD_CONF: Release
@@ -97,7 +106,7 @@ jobs:
       # DetachedProcessIntegrationTests is Integration too, and cheap enough for every push: each case starts a real short-lived
       # TestChild that sleeps (never spins), reads a class or a file back and ends what it started in a finally, in a few seconds.
       # Its cases are Windows only until the Unix leg lands, so on Linux this step has not run anything yet.
-      run: dotnet test src/Node.Lib.Tests -c $BUILD_CONF --no-build --filter "FullyQualifiedName~DetachedProcessIntegrationTests" --logger "console;verbosity=detailed"
+      run: dotnet test src/Node.Lib.Tests -c $BUILD_CONF --no-build --filter "(FullyQualifiedName~DetachedProcessIntegrationTests|FullyQualifiedName~ProcessIoAccountingTests)" --logger "console;verbosity=detailed"
     - name: Upload NuGet package
       if: runner.os == 'Linux'
       uses: actions/upload-artifact@v7
