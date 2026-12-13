@@ -4,7 +4,10 @@
     <OutputType>Library</OutputType>
     <TargetFramework>net10.0</TargetFramework>
     <RootNamespace>Node.Lib</RootNamespace>
-    <PackageId>Node.Lib</PackageId>
+    <!-- The package id carries the org prefix (SharpAstro/.github#20). Up to 1.6 it was
+         published as Node.Lib, deprecated on nuget.org in favour of this id; the move is why
+         2.0 is a major release. The assembly, the csproj and the namespace keep their names. -->
+    <PackageId>SharpAstro.Node</PackageId>
     <Description>The pieces a per-user local node shares with its clients: where its Unix domain socket and data folder are, the lock that admits one node to a socket, and an HTTP handler that connects through the socket. BCL only, AOT/trim friendly.</Description>
     <PackageTags>Node;UnixDomainSocket;Socket;Lock;LocalServer;IPC</PackageTags>
     <IsAotCompatible>true</IsAotCompatible>
