@@ -15,6 +15,8 @@ using Node.Lib.Processes;
 //                     child's on two lines, flushes, then sleeps <seconds> too
 //   both <out> <err>  writes <out> on one line to stdout and <err> on one line to stderr, exits
 //   end-group <name> [pid]  calls DetachedProcess.TryEndGroup(name, pid); exits 0 when it ended a group, 1 when it did not
+//   own-process      writes what OwnProcess.JobObject() and OwnProcess.Cgroup() answer: "job:none" or "job:<limits read>:<kills on close>", then
+//                     "cgroup:yes" or "cgroup:no"; exits 0
 //   loopback <bytes>  waits for one line on stdin (a blocking read), then listens on 127.0.0.1 port 0, connects to itself, sends <bytes>
 //                     and reads them back, with socket timeouts as its deadline; exits 0 (1 when the bytes did not come back)
 return args switch
@@ -29,6 +31,7 @@ return args switch
     ["cat"] => Cat(),
     ["spawn", var seconds] => Spawn(int.Parse(seconds)),
     ["both", var output, var error] => Both(output, error),
+    ["own-process"] => OwnProcessReport(),
     ["loopback", var bytes] => Loopback(int.Parse(bytes)),
     ["end-group", var name] => EndGroup(name, null),
     ["end-group", var name, var pid] => EndGroup(name, int.Parse(pid)),
@@ -107,6 +110,15 @@ static int Both(string output, string error)
     Console.Out.Flush();
     Console.Error.WriteLine(error);
     Console.Error.Flush();
+    return 0;
+}
+
+static int OwnProcessReport()
+{
+    var job = OwnProcess.JobObject();
+    Console.Out.WriteLine(job is null ? "job:none" : $"job:{job.LimitsRead}:{job.KillsOnClose}");
+    Console.Out.WriteLine(OwnProcess.Cgroup() is null ? "cgroup:no" : "cgroup:yes");
+    Console.Out.Flush();
     return 0;
 }
 

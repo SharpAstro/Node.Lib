@@ -16,7 +16,7 @@ child, and on Linux a scope, a group and an output file). `.github/workflows/int
 **Which to use.** `DetachedProcess` when the child must outlive its starter (a node, a build job): it takes `DetachedOptions` (a priority,
 Idle or BelowNormal, held on its whole tree; a group name another process ends with `DetachedProcess.TryEndGroup`; its output to a file),
 reports what held in a `DetachedReport` and hands out the `Process`. `ContainedProcess` when the child is held down and dies with its parent
-(CPU and memory caps). `ProcessIoAccounting` reads the I/O of a running process (Windows: an anonymous nested job, OtherTransferCount; elsewhere
+(CPU and memory caps). `OwnProcess` reads this process's own containment (`JobObject()`: in a Windows job, kills on close; `Cgroup()`: `/proc/self/cgroup` on Linux), so job object and cgroup code stays in Node.Lib (SharpAstro/.github#19). `ProcessIoAccounting` reads the I/O of a running process (Windows: an anonymous nested job, OtherTransferCount; elsewhere
 it says unavailable).
 
 ## Build & test
