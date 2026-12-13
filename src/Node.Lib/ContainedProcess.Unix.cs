@@ -46,7 +46,7 @@ internal static class UnixProbe
             Os = os,
             ProcessorCount = processorCount,
             // A transient scope needs a reachable user manager (a user bus); only running one shows it.
-            SystemdRun = tools.OnPath("systemd-run") && tools.Run("systemd-run", "--user", "--scope", "--quiet", "true") is { Started: true, ExitCode: 0 },
+            SystemdRun = ScopeProbe(tools).Works,
             Setpriv = tools.OnPath("setpriv") && SetprivKnowsPdeathsig(tools.Run("setpriv", "--help")),
             Nice = tools.OnPath("nice"),
             Ionice = tools.OnPath("ionice"),
@@ -77,6 +77,27 @@ internal static class UnixProbe
             return [];
         }
         return controllers?.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).ToImmutableHashSet(StringComparer.Ordinal);
+    }
+
+    /// <summary>
+    /// Whether <c>systemd-run --user --scope</c> can make a scope here (it needs a reachable user manager, which only running one
+    /// shows), and when it cannot, why: the probe's own output, so a report can say it.
+    /// </summary>
+    internal static (bool Works, string? Reason) ScopeProbe(IUnixTools tools)
+    {
+        if (!tools.OnPath("systemd-run"))
+        {
+            return (false, "systemd-run is not installed");
+        }
+        var result = tools.Run("systemd-run", "--user", "--scope", "--quiet", "true");
+        if (result is { Started: true, ExitCode: 0 })
+        {
+            return (true, null);
+        }
+        var said = result.Output.Trim();
+        return (false, result.Started
+            ? $"systemd-run --user --scope failed (exit code {result.ExitCode}){(said.Length == 0 ? "" : ": " + said)}"
+            : $"systemd-run could not be started: {said}");
     }
 
     /// <summary>An old setpriv has no --pdeathsig; its help is where that shows.</summary>

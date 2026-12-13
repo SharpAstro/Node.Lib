@@ -55,8 +55,8 @@ public sealed partial class DetachedProcess : IDisposable
     /// <summary>
     /// As the 4-argument start, holding <paramref name="options"/> as well (a priority on the whole tree, a named group, an
     /// output file). A step that fails is said in <see cref="Report"/>, not thrown; an option that is invalid is thrown.
-    /// On Linux and macOS this is a stand-in for now: it starts as the 4-argument one does and reports each asked option not
-    /// available.
+    /// On Linux the command runs under setsid, in a systemd user scope named after the group when one works, under nice (and
+    /// ionice for Idle) and with its output in the file; on macOS a priority is taskpolicy -b and there is no group.
     /// </summary>
     public static DetachedProcess Start(string path, IReadOnlyList<string> arguments, string workingDirectory, IReadOnlyDictionary<string, string?> environment, DetachedOptions options)
     {
@@ -67,42 +67,19 @@ public sealed partial class DetachedProcess : IDisposable
             return StartOnWindows(path, arguments, workingDirectory, environment, options);
         }
 
-        var start = new ProcessStartInfo(path)
-        {
-            UseShellExecute = false,
-            WorkingDirectory = workingDirectory,
-        };
-        foreach (var argument in arguments)
-        {
-            start.ArgumentList.Add(argument);
-        }
-        foreach (var (name, value) in environment)
-        {
-            if (value is null)
-            {
-                start.Environment.Remove(name);
-            }
-            else
-            {
-                start.Environment[name] = value;
-            }
-        }
-
-        var process = Process.Start(start) ?? throw new InvalidOperationException($"Could not start {path}");
-        return new DetachedProcess(process.Id, outlivesClient: true, process,
-            DetachedPlanning.NotAvailable(options, "this system's detached options are not implemented yet"));
+        return StartOnUnix(path, arguments, workingDirectory, environment, options);
     }
 
     /// <summary>
     /// Ends every process of the group <paramref name="name"/> (a <see cref="DetachedOptions.GroupName"/>) from any process,
     /// one that started after the client was gone included; false when there is no such group or it could not be ended.
     /// Windows: opens the job object by its name and terminates it. <paramref name="processId"/> is for Unix, where a group
-    /// with no scope is the process's own process group; Windows ignores it. On Unix this is a stand-in that returns false.
+    /// with no scope is the process's own process group; Windows ignores it. Linux ends the group's scope, else the process group of <paramref name="processId"/> (the session setsid made); macOS has neither and returns false.
     /// </summary>
     public static bool TryEndGroup(string name, int? processId = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
-        return OperatingSystem.IsWindows() && TryEndGroupOnWindows(name);
+        return OperatingSystem.IsWindows() ? TryEndGroupOnWindows(name) : TryEndGroupOnUnix(name, processId);
     }
 
     /// <summary>The process's exit code, once it has exited.</summary>

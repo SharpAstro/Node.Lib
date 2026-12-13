@@ -10,7 +10,7 @@ namespace Node.Lib.Tests;
 /// The detached options on a real system, with a real short-lived child (Node.Lib.TestChild sleeps, never spins, and ends by itself
 /// within its seconds): a priority read back on the child and its grandchild, a group ended by name from a second process, and
 /// the output file. Every wait has a deadline; every child and grandchild is ended in a finally, through handles taken early.
-/// Windows only for now: the Unix side is a stand-in until its own leg.
+/// The Windows cases skip elsewhere and the Linux cases (setsid, nice, ionice, a systemd scope) skip off Linux, each saying why.
 /// </summary>
 [Trait("Category", "Integration")]
 public sealed class DetachedProcessIntegrationTests
@@ -212,6 +212,154 @@ public sealed class DetachedProcessIntegrationTests
         finally
         {
             RealChild.KillQuietly(detached.Process!);
+        }
+    }
+
+    // ---- Linux ----
+
+    private static string Read(string tool, params string[] arguments)
+    {
+        var start = new ProcessStartInfo(tool) { RedirectStandardOutput = true, UseShellExecute = false };
+        foreach (var argument in arguments)
+        {
+            start.ArgumentList.Add(argument);
+        }
+        using var process = Process.Start(start)!;
+        var text = process.StandardOutput.ReadToEndAsync();
+        process.WaitForExit(Deadline).ShouldBeTrue();
+        return text.GetAwaiter().GetResult().Trim();
+    }
+
+    [Theory]
+    [InlineData(DetachedPriority.Idle, 19)]
+    [InlineData(DetachedPriority.BelowNormal, 10)]
+    public async Task OnLinuxANiceReadsBackOnTheChildAndItsChildAndIdleHasTheIdleIoClass(DetachedPriority priority, int nice)
+    {
+        RealChild.NeedLinux();
+        var file = TempFile();
+        Process? grandchild = null;
+        using var detached = Start(new DetachedOptions { Priority = priority, OutputPath = file }, "spawn", Seconds);
+        var child = detached.Process.ShouldNotBeNull();
+        try
+        {
+            NeedApplied(detached, DetachedHold.Priority);
+            NeedApplied(detached, DetachedHold.Output);
+
+            var (childId, grandchildId) = await ReadPids(file);
+            childId.ShouldBe(detached.Id, "every wrapper execs in place, so the started pid is the command's");
+            grandchild = Process.GetProcessById(grandchildId);
+
+            var tools = new SystemUnixTools();
+            UnixContainmentOs.ReadNice(tools, childId).ShouldBe(nice);
+            UnixContainmentOs.ReadNice(tools, grandchildId).ShouldBe(nice);
+            if (priority == DetachedPriority.Idle)
+            {
+                if (!tools.OnPath("ionice"))
+                {
+                    Assert.Skip("ionice is not installed here.");
+                }
+                Read("ionice", "-p", childId.ToString()).ShouldStartWith("idle");
+                Read("ionice", "-p", grandchildId.ToString()).ShouldStartWith("idle");
+            }
+        }
+        finally
+        {
+            RealChild.KillQuietly(child);
+            if (grandchild is not null)
+            {
+                RealChild.KillQuietly(grandchild);
+                grandchild.Dispose();
+            }
+            File.Delete(file);
+        }
+    }
+
+    [Fact]
+    public async Task OnLinuxAGroupEndedByNameFromASecondProcessTakesTheGrandchildWithIt()
+    {
+        RealChild.NeedLinux();
+        var file = TempFile();
+        var group = $"node-lib-test-{Guid.NewGuid():N}";
+        Process? grandchild = null;
+        using var detached = Start(new DetachedOptions { GroupName = group, OutputPath = file }, "spawn", Seconds);
+        var child = detached.Process.ShouldNotBeNull();
+        try
+        {
+            NeedApplied(detached, DetachedHold.Group);
+            NeedApplied(detached, DetachedHold.Output);
+
+            var (_, grandchildId) = await ReadPids(file);
+            grandchild = Process.GetProcessById(grandchildId);
+            child.HasExited.ShouldBeFalse();
+
+            using var ender = Process.Start(RealChild.Child("end-group", group, detached.Id.ToString()))!;
+            await WaitForExit(ender);
+            ender.ExitCode.ShouldBe(0, "end-group reports the group ended");
+
+            await WaitForExit(child);
+            await WaitForExit(grandchild);
+        }
+        finally
+        {
+            DetachedProcess.TryEndGroup(group, detached.Id);
+            RealChild.KillQuietly(child);
+            if (grandchild is not null)
+            {
+                RealChild.KillQuietly(grandchild);
+                grandchild.Dispose();
+            }
+            File.Delete(file);
+        }
+    }
+
+    [Fact]
+    public async Task OnLinuxAScopeEndsByNameAloneWhenTheSystemCanMakeOne()
+    {
+        RealChild.NeedLinux();
+        var group = $"node-lib-test-{Guid.NewGuid():N}";
+        using var detached = Start(new DetachedOptions { GroupName = group }, "sleep", Seconds);
+        var child = detached.Process.ShouldNotBeNull();
+        try
+        {
+            NeedApplied(detached, DetachedHold.Scope);
+            DetachedProcess.TryEndGroup(group).ShouldBeTrue("the unit is found by its name, with no process id");
+            await WaitForExit(child);
+        }
+        finally
+        {
+            DetachedProcess.TryEndGroup(group, detached.Id);
+            RealChild.KillQuietly(child);
+        }
+    }
+
+    [Fact]
+    public void OnLinuxEndingAGroupThatDoesNotExistIsFalse()
+    {
+        RealChild.NeedLinux();
+        DetachedProcess.TryEndGroup($"node-lib-test-{Guid.NewGuid():N}").ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task OnLinuxBothStdoutAndStderrReachTheFile()
+    {
+        RealChild.NeedLinux();
+        var file = TempFile();
+        using var detached = Start(new DetachedOptions { OutputPath = file }, "both", "to-stdout", "to-stderr");
+        var child = detached.Process.ShouldNotBeNull();
+        try
+        {
+            NeedApplied(detached, DetachedHold.Output);
+            await WaitForExit(child);
+            child.ExitCode.ShouldBe(0);
+
+            var lines = ReadShared(file).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            lines.ShouldContain("to-stdout");
+            lines.ShouldContain("to-stderr");
+        }
+        finally
+        {
+            RealChild.KillQuietly(child);
+            File.Delete(file);
         }
     }
 }

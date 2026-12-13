@@ -14,7 +14,7 @@ using Node.Lib.Processes;
 //   spawn <seconds>   starts a plain child in sleep mode (it inherits this process's job and priority), writes its own pid and the
 //                     child's on two lines, flushes, then sleeps <seconds> too
 //   both <out> <err>  writes <out> on one line to stdout and <err> on one line to stderr, exits
-//   end-group <name>  calls DetachedProcess.TryEndGroup(name); exits 0 when it ended a group, 1 when it did not
+//   end-group <name> [pid]  calls DetachedProcess.TryEndGroup(name, pid); exits 0 when it ended a group, 1 when it did not
 return args switch
 {
     ["sleep", var seconds] => Sleep(int.Parse(seconds)),
@@ -27,7 +27,8 @@ return args switch
     ["cat"] => Cat(),
     ["spawn", var seconds] => Spawn(int.Parse(seconds)),
     ["both", var output, var error] => Both(output, error),
-    ["end-group", var name] => EndGroup(name),
+    ["end-group", var name] => EndGroup(name, null),
+    ["end-group", var name, var pid] => EndGroup(name, int.Parse(pid)),
     _ => Usage(),
 };
 
@@ -106,7 +107,7 @@ static int Both(string output, string error)
     return 0;
 }
 
-static int EndGroup(string name) => DetachedProcess.TryEndGroup(name) ? 0 : 1;
+static int EndGroup(string name, int? pid) => DetachedProcess.TryEndGroup(name, pid) ? 0 : 1;
 
 static int Write(params string[] lines)
 {
@@ -127,6 +128,6 @@ static int Cat()
 
 static int Usage()
 {
-    Console.Error.WriteLine("usage: sleep <seconds> | alloc <MB> | parent <seconds> | hold <seconds> | cwd | env <NAME> | echo <args...> | cat | spawn <seconds> | both <out> <err> | end-group <name>");
+    Console.Error.WriteLine("usage: sleep <seconds> | alloc <MB> | parent <seconds> | hold <seconds> | cwd | env <NAME> | echo <args...> | cat | spawn <seconds> | both <out> <err> | end-group <name> [pid]");
     return 2;
 }

@@ -16,6 +16,14 @@ internal static class RealChild
         }
     }
 
+    internal static void NeedLinux()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Skip("This case needs Linux (setsid, nice, ionice and /proc).");
+        }
+    }
+
     internal static ProcessStartInfo Child(params string[] arguments)
     {
         var start = new ProcessStartInfo(TestChild) { CreateNoWindow = true };
