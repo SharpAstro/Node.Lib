@@ -47,10 +47,45 @@ public sealed class DetachedProcessIntegrationTests
         limit.CancelAfter(Deadline);
         while (true)
         {
-            var lines = ReadShared(path).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            // On Unix the shell prelude creates the file after Start returns, so a missing file is not yet written.
+            string text;
+            try
+            {
+                text = ReadShared(path);
+            }
+            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+            {
+                text = string.Empty;
+            }
+            var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
             if (lines.Length >= 2 && int.TryParse(lines[0], out var child) && int.TryParse(lines[1], out var grandchild))
             {
                 return (child, grandchild);
+            }
+            await Task.Delay(50, limit.Token);
+        }
+    }
+
+    /// <summary>
+    /// Waits under a deadline until the process's cgroup names the group's scope: a kill sent while systemd-run is still
+    /// making the unit can succeed and signal nothing.
+    /// </summary>
+    private static async Task WaitUntilInScope(int pid, string group)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        limit.CancelAfter(Deadline);
+        var unit = DetachedUnixPlanner.ScopeUnit(group) + ".scope";
+        while (true)
+        {
+            try
+            {
+                if (File.ReadAllText($"/proc/{pid}/cgroup").Contains(unit, StringComparison.Ordinal))
+                {
+                    return;
+                }
+            }
+            catch (IOException)
+            {
             }
             await Task.Delay(50, limit.Token);
         }
@@ -322,6 +357,7 @@ public sealed class DetachedProcessIntegrationTests
         try
         {
             NeedApplied(detached, DetachedHold.Scope);
+            await WaitUntilInScope(child.Id, group);
             DetachedProcess.TryEndGroup(group).ShouldBeTrue("the unit is found by its name, with no process id");
             await WaitForExit(child);
         }

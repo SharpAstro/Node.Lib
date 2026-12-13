@@ -341,7 +341,7 @@ public sealed class DetachedPlanningTests
 
     private static readonly string[] Command = ["/opt/app/run", "--flag", "a b; rm -rf /", "$(x)"];
 
-    private static FakeTools Linux(bool systemdRun = true, bool setsid = true, bool nice = true, bool ionice = true, bool bash = true, bool scope = true)
+    private static FakeTools Linux(bool systemdRun = true, bool setsid = true, bool nice = true, bool ionice = true, bool bash = true, bool scope = true, bool noExpand = true)
     {
         var tools = new FakeTools { Path = [] };
         if (systemdRun) { tools.Path.Add("systemd-run"); }
@@ -352,6 +352,10 @@ public sealed class DetachedPlanningTests
         if (!scope)
         {
             tools.Results["systemd-run --user --scope --quiet true"] = new(true, 1, "Failed to connect to bus: No medium found\n");
+        }
+        if (!noExpand)
+        {
+            tools.Results["systemd-run --user --scope --quiet --expand-environment=no true"] = new(true, 2, "unknown option");
         }
         return tools;
     }
@@ -406,7 +410,7 @@ public sealed class DetachedPlanningTests
     public void AGroupWithAScopeRunsUnderSystemdRunNamedAfterTheGroup()
     {
         var plan = PlanLinux(new DetachedOptions { GroupName = "my group/1", Priority = DetachedPriority.Idle }, Linux());
-        Argv(plan).ShouldBe(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit=my_group_1",
+        Argv(plan).ShouldBe(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit=my_group_1", "--expand-environment=no",
             "setsid", "nice", "-n", "19", "ionice", "-c3", .. Command]);
         plan.Unit.ShouldBe("my_group_1");
         plan.Report.Of(DetachedHold.Scope)!.Status.ShouldBe(LimitStatus.Applied);
@@ -453,7 +457,7 @@ public sealed class DetachedPlanningTests
     [Fact]
     public void WithoutSetsidAScopeStillTakesTheGroup()
     {
-        Argv(PlanLinux(Group, Linux(setsid: false))).ShouldBe(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit=g", .. Command]);
+        Argv(PlanLinux(Group, Linux(setsid: false))).ShouldBe(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit=g", "--expand-environment=no", .. Command]);
     }
 
     [Fact]
@@ -463,7 +467,28 @@ public sealed class DetachedPlanningTests
         DetachedUnixPlanner.Probe(tools, ContainmentOsKind.Linux, probeScope: false).ScopeWorks.ShouldBeFalse();
         tools.Ran.ShouldBeEmpty();
         DetachedUnixPlanner.Probe(tools, ContainmentOsKind.Linux, probeScope: true).ScopeWorks.ShouldBeTrue();
-        tools.Ran.ShouldBe(["systemd-run --user --scope --quiet true"]);
+        tools.Ran.ShouldBe(["systemd-run --user --scope --quiet true", "systemd-run --user --scope --quiet --expand-environment=no true"]);
+    }
+
+    [Fact]
+    public void AnOlderSystemdThatDoesNotKnowTheFlagGetsNoFlag()
+    {
+        var plan = PlanLinux(Group, Linux(noExpand: false));
+        Argv(plan).ShouldNotContain("--expand-environment=no");
+        plan.Report.Of(DetachedHold.Scope)!.Status.ShouldBe(LimitStatus.Applied);
+    }
+
+    [Fact]
+    public void ADollarBraceInTheCommandOrTheOutputPathStaysOneUntouchedArgumentUnderAScope()
+    {
+        var plan = DetachedUnixPlanner.Plan(new DetachedOptions { GroupName = "g", OutputPath = "/tmp/${HOME}/o" },
+            DetachedUnixPlanner.Probe(Linux(), ContainmentOsKind.Linux, true), "/bin/${X}", ["--a=${Y}"]);
+        var argv = Argv(plan);
+        argv.ShouldContain("--expand-environment=no");
+        argv.ShouldContain("/tmp/${HOME}/o");
+        argv.ShouldContain("/bin/${X}");
+        argv.ShouldContain("--a=${Y}");
+        argv.Select(a => a.Contains("${HOME}") || a.Contains("${X}") || a.Contains("${Y}")).Count(x => x).ShouldBe(3);
     }
 
     [Fact]

@@ -11,7 +11,7 @@ Tests that need real limits or real processes carry `[Trait("Category", "Integra
 three classes, each a real short-lived child that ends by itself and each with its own CI step on both OSes:
 `ContainedProcessExitTests` ("Test exit waits") and `ContainedProcessIdleTests` ("Test idle priority", read-backs of the idle class
 and nice) and `DetachedProcessIntegrationTests` ("Test detached processes", a priority, a group and an output file on a real
-child; Windows cases only until the Unix side lands). `.github/workflows/integration.yml` (workflow_dispatch only, ubuntu and windows) runs all of them on demand.
+child, and on Linux a scope, a group and an output file). `.github/workflows/integration.yml` (workflow_dispatch only, ubuntu and windows) runs all of them on demand.
 
 **Which to use.** `DetachedProcess` when the child must outlive its starter (a node, a build job): it takes `DetachedOptions` (a priority,
 Idle or BelowNormal, held on its whole tree; a group name another process ends with `DetachedProcess.TryEndGroup`; its output to a file),
