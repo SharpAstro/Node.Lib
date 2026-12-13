@@ -105,7 +105,7 @@ jobs:
     - name: Test detached processes
       # DetachedProcessIntegrationTests is Integration too, and cheap enough for every push: each case starts a real short-lived
       # TestChild that sleeps (never spins), reads a class or a file back and ends what it started in a finally, in a few seconds.
-      # Its cases are Windows only until the Unix leg lands, so on Linux this step has not run anything yet.
+      # Windows runs its cases and Linux runs its own (nice, ionice, a group by name, a scope when the runner has a user manager).
       run: dotnet test src/Node.Lib.Tests -c $BUILD_CONF --no-build --filter "(FullyQualifiedName~DetachedProcessIntegrationTests|FullyQualifiedName~ProcessIoAccountingTests)" --logger "console;verbosity=detailed"
     - name: Upload NuGet package
       if: runner.os == 'Linux'

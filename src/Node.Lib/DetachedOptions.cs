@@ -31,13 +31,15 @@ public sealed record DetachedOptions
     /// <summary>
     /// A name for the process and its tree, so <see cref="DetachedProcess.TryEndGroup"/> can end all of it from any process,
     /// including one that started after the client was gone. Windows: the name of a job object (no backslash), kept alive by a
-    /// handle copied into the child. Make it unique per tree: a second start under a name in use joins that group.
+    /// handle copied into the child. Make it unique per tree. A second start under a name in use joins that group on Windows (a named job object); on Linux a second
+    /// <c>systemd-run --unit</c> of the same name fails and the command never runs, and the report cannot tell. On Windows the name
+    /// lives only as long as the handle in the direct child: if that child exits while a grandchild lives, <see cref="DetachedProcess.TryEndGroup"/> is false though the tree runs.
     /// </summary>
     public string? GroupName { get; init; }
 
     /// <summary>
     /// A file that receives stdout and stderr through one handle (so the two share one file position, and the file is
-    /// created or truncated). Standard input is the null device and no other handle is inherited.
+    /// created or truncated; on Linux and macOS the shell that opens it runs after Start returns, so the file may appear a moment later and a file that cannot be created ends the child at once while the report still says applied). Standard input is the null device and no other handle is inherited.
     /// </summary>
     public string? OutputPath { get; init; }
 

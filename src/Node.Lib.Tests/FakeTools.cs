@@ -10,6 +10,7 @@ internal sealed class FakeTools : IUnixTools
     public Dictionary<string, ToolResult> Results { get; init; } = new()
     {
         ["systemd-run --user --scope --quiet true"] = new(true, 0, ""),
+        ["systemd-run --user --scope --quiet --expand-environment=no true"] = new(true, 0, ""),
         ["setpriv --help"] = new(true, 0, "Usage: setpriv [options]\n --pdeathsig <keep|clear|<signame>>"),
     };
     public Dictionary<string, string> Texts { get; init; } = [];

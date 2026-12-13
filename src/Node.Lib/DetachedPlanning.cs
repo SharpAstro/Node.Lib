@@ -191,6 +191,13 @@ internal sealed record DetachedUnixTools
     /// <summary><c>systemd-run --user --scope</c> made a scope when asked.</summary>
     public bool ScopeWorks { get; init; }
 
+    /// <summary>
+    /// <c>systemd-run --scope</c> takes <c>--expand-environment=no</c> (systemd 246 or newer). Without it systemd-run expands
+    /// <c>${NAME}</c> in the command's argv itself, so the flag is passed whenever it is known; an older systemd does not expand
+    /// for scopes and does not know the flag.
+    /// </summary>
+    public bool ScopeNoExpand { get; init; }
+
     /// <summary>Why <see cref="ScopeWorks"/> is false: the probe's own output.</summary>
     public string? ScopeReason { get; init; }
 }
@@ -225,6 +232,7 @@ internal static class DetachedUnixPlanner
             };
         }
         var (works, reason) = probeScope ? UnixProbe.ScopeProbe(tools) : (false, null);
+        var noExpand = works && tools.Run("systemd-run", "--user", "--scope", "--quiet", "--expand-environment=no", "true") is { Started: true, ExitCode: 0 };
         return new DetachedUnixTools
         {
             Os = os,
@@ -233,6 +241,7 @@ internal static class DetachedUnixPlanner
             Ionice = tools.OnPath("ionice"),
             Bash = Bash(tools),
             ScopeWorks = works,
+            ScopeNoExpand = noExpand,
             ScopeReason = reason,
         };
     }
@@ -278,6 +287,11 @@ internal static class DetachedUnixPlanner
         {
             unit = ScopeUnit(options.GroupName!);
             argv.AddRange("systemd-run", "--user", "--scope", "--quiet", "--collect", $"--unit={unit}");
+            if (tools.ScopeNoExpand)
+            {
+                // systemd-run would otherwise expand ${NAME} in the prelude, the command and the output path itself.
+                argv.Add("--expand-environment=no");
+            }
         }
         if (tools.Setsid)
         {
