@@ -15,6 +15,8 @@ using Node.Lib.Processes;
 //                     child's on two lines, flushes, then sleeps <seconds> too
 //   both <out> <err>  writes <out> on one line to stdout and <err> on one line to stderr, exits
 //   end-group <name> [pid]  calls DetachedProcess.TryEndGroup(name, pid); exits 0 when it ended a group, 1 when it did not
+//   loopback <bytes>  waits for one line on stdin (a blocking read), then listens on 127.0.0.1 port 0, connects to itself, sends <bytes>
+//                     and reads them back, with socket timeouts as its deadline; exits 0 (1 when the bytes did not come back)
 return args switch
 {
     ["sleep", var seconds] => Sleep(int.Parse(seconds)),
@@ -27,6 +29,7 @@ return args switch
     ["cat"] => Cat(),
     ["spawn", var seconds] => Spawn(int.Parse(seconds)),
     ["both", var output, var error] => Both(output, error),
+    ["loopback", var bytes] => Loopback(int.Parse(bytes)),
     ["end-group", var name] => EndGroup(name, null),
     ["end-group", var name, var pid] => EndGroup(name, int.Parse(pid)),
     _ => Usage(),
@@ -109,6 +112,46 @@ static int Both(string output, string error)
 
 static int EndGroup(string name, int? pid) => DetachedProcess.TryEndGroup(name, pid) ? 0 : 1;
 
+static int Loopback(int count)
+{
+    Console.In.ReadLine();
+    var timeout = (int)TimeSpan.FromSeconds(20).TotalMilliseconds;
+    using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+    listener.Start();
+    using var client = new System.Net.Sockets.TcpClient { SendTimeout = timeout, ReceiveTimeout = timeout };
+    client.Connect(System.Net.IPAddress.Loopback, ((System.Net.IPEndPoint)listener.LocalEndpoint).Port);
+    using var server = listener.AcceptTcpClient();
+    server.SendTimeout = timeout;
+    server.ReceiveTimeout = timeout;
+    var data = new byte[count];
+    var stream = client.GetStream();
+    stream.Write(data);
+    var received = 0;
+    var peer = server.GetStream();
+    var buffer = new byte[8192];
+    while (received < count)
+    {
+        var n = peer.Read(buffer, 0, Math.Min(buffer.Length, count - received));
+        if (n == 0)
+        {
+            break;
+        }
+        peer.Write(buffer, 0, n);
+        received += n;
+    }
+    var echoed = 0;
+    while (echoed < received)
+    {
+        var n = stream.Read(buffer, 0, Math.Min(buffer.Length, received - echoed));
+        if (n == 0)
+        {
+            break;
+        }
+        echoed += n;
+    }
+    return echoed == count ? 0 : 1;
+}
+
 static int Write(params string[] lines)
 {
     foreach (var line in lines)
@@ -128,6 +171,6 @@ static int Cat()
 
 static int Usage()
 {
-    Console.Error.WriteLine("usage: sleep <seconds> | alloc <MB> | parent <seconds> | hold <seconds> | cwd | env <NAME> | echo <args...> | cat | spawn <seconds> | both <out> <err> | end-group <name> [pid]");
+    Console.Error.WriteLine("usage: sleep <seconds> | alloc <MB> | parent <seconds> | hold <seconds> | cwd | env <NAME> | echo <args...> | cat | spawn <seconds> | both <out> <err> | loopback <bytes> | end-group <name> [pid]");
     return 2;
 }

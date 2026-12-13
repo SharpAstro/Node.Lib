@@ -13,6 +13,12 @@ three classes, each a real short-lived child that ends by itself and each with i
 and nice) and `DetachedProcessIntegrationTests` ("Test detached processes", a priority, a group and an output file on a real
 child; Windows cases only until the Unix side lands). `.github/workflows/integration.yml` (workflow_dispatch only, ubuntu and windows) runs all of them on demand.
 
+**Which to use.** `DetachedProcess` when the child must outlive its starter (a node, a build job): it takes `DetachedOptions` (a priority,
+Idle or BelowNormal, held on its whole tree; a group name another process ends with `DetachedProcess.TryEndGroup`; its output to a file),
+reports what held in a `DetachedReport` and hands out the `Process`. `ContainedProcess` when the child is held down and dies with its parent
+(CPU and memory caps). `ProcessIoAccounting` reads the I/O of a running process (Windows: an anonymous nested job, OtherTransferCount; elsewhere
+it says unavailable).
+
 ## Build & test
 
 ```bash

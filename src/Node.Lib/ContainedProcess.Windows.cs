@@ -845,6 +845,7 @@ internal sealed partial class WindowsJob : IDisposable
     private const uint LimitKillOnJobClose = 0x00002000;
     private const int ExtendedLimitInformation = 9;
     private const int CpuRateControlInformation = 15;
+    private const int BasicAndIoAccountingInformation = 8;
     private const uint CpuRateEnable = 1;
     private const uint CpuRateWeightBased = 2;
     private const uint CpuRateHardCap = 4;
@@ -958,6 +959,29 @@ internal sealed partial class WindowsJob : IDisposable
         }
     }
 
+    /// <summary>Puts a process (and so what it starts later) in this job; false with the Win32 error when it cannot (it may already be in a job that forbids nesting).</summary>
+    public bool Assign(nint process, out string error)
+    {
+        if (!WindowsContainmentOs.AssignProcessToJobObject(_handle, process))
+        {
+            error = $"AssignProcessToJobObject failed: {new Win32Exception(Marshal.GetLastPInvokeError()).Message}";
+            return false;
+        }
+        error = "";
+        return true;
+    }
+
+    /// <summary>The job's OtherTransferCount (bytes of every non-read, non-write I/O of its processes, which carries socket traffic), or null when it cannot be read.</summary>
+    public long? QueryOtherTransferBytes()
+    {
+        var handle = _handle;
+        if (handle == 0 || !QueryInformationJobObject(handle, BasicAndIoAccountingInformation, out BasicAndIoAccounting info, Marshal.SizeOf<BasicAndIoAccounting>(), out _))
+        {
+            return null;
+        }
+        return (long)info.Io.OtherTransferCount;
+    }
+
     public bool KillsOnClose => (QueryLimits().Flags & LimitKillOnJobClose) != 0;
 
     /// <summary>The CPU rate control, read back: its flags (enable, weight, hard cap) and value.</summary>
@@ -1007,6 +1031,15 @@ internal sealed partial class WindowsJob : IDisposable
         public nuint PeakJobMemoryUsed;
     }
 
+    // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION then IO_COUNTERS
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BasicAndIoAccounting
+    {
+        public long TotalUserTime, TotalKernelTime, ThisPeriodTotalUserTime, ThisPeriodTotalKernelTime;
+        public uint TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses;
+        public IoCounters Io;
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     private struct CpuRate
     {
@@ -1036,4 +1069,8 @@ internal sealed partial class WindowsJob : IDisposable
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool QueryInformationJobObject(nint job, int informationClass, out CpuRate information, int size, out int returned);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool QueryInformationJobObject(nint job, int informationClass, out BasicAndIoAccounting information, int size, out int returned);
 }
