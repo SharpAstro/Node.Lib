@@ -1,0 +1,28 @@
+using Node.Lib.Processes;
+
+namespace Node.Lib.Tests;
+
+/// <summary>A machine's tools as a test says them: what is on PATH, which files exist and read, and what each run prints. Shared by the Unix planning tests.</summary>
+internal sealed class FakeTools : IUnixTools
+{
+    public HashSet<string> Path { get; init; } = ["systemd-run", "setpriv", "nice", "ionice"];
+    public HashSet<string> Files { get; init; } = [];
+    public Dictionary<string, ToolResult> Results { get; init; } = new()
+    {
+        ["systemd-run --user --scope --quiet true"] = new(true, 0, ""),
+        ["setpriv --help"] = new(true, 0, "Usage: setpriv [options]\n --pdeathsig <keep|clear|<signame>>"),
+    };
+    public Dictionary<string, string> Texts { get; init; } = [];
+    public List<string> Ran { get; } = [];
+
+    public bool OnPath(string tool) => Path.Contains(tool);
+    public bool FileExists(string path) => Files.Contains(path);
+    public string? ReadText(string path) => Texts.GetValueOrDefault(path);
+
+    public ToolResult Run(string tool, params string[] arguments)
+    {
+        var line = string.Join(' ', [tool, .. arguments]);
+        Ran.Add(line);
+        return Results.TryGetValue(line, out var result) ? result : new ToolResult(false, -1, "not found");
+    }
+}

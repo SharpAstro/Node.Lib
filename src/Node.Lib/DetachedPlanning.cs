@@ -170,3 +170,226 @@ internal static class DetachedPlanning
         return DetachedOutcome.Applied(DetachedHold.Group, $"job \"{name}\" takes the whole tree, kept by a handle in the child");
     }
 }
+
+/// <summary>What a Linux or macOS machine has for a detached start, found once per process through <see cref="IUnixTools"/>.</summary>
+internal sealed record DetachedUnixTools
+{
+    public required ContainmentOsKind Os { get; init; }
+
+    /// <summary><c>setsid</c> is installed (Linux).</summary>
+    public bool Setsid { get; init; }
+
+    public bool Nice { get; init; }
+    public bool Ionice { get; init; }
+
+    /// <summary><c>taskpolicy</c> is installed (macOS).</summary>
+    public bool Taskpolicy { get; init; }
+
+    /// <summary>The bash that closes any descriptor number, or null for a plain <c>/bin/sh</c> (descriptors 3 to 9 only).</summary>
+    public string? Bash { get; init; }
+
+    /// <summary><c>systemd-run --user --scope</c> made a scope when asked.</summary>
+    public bool ScopeWorks { get; init; }
+
+    /// <summary>Why <see cref="ScopeWorks"/> is false: the probe's own output.</summary>
+    public string? ScopeReason { get; init; }
+}
+
+/// <summary>What a Linux or macOS detached start runs and says it held. Pure: the argv is the whole decision.</summary>
+internal sealed record DetachedUnixPlan
+{
+    public required string Program { get; init; }
+    public required ImmutableArray<string> Arguments { get; init; }
+    public required DetachedReport Report { get; init; }
+
+    /// <summary>The systemd scope unit (without its <c>.scope</c> suffix) the command runs in, or null.</summary>
+    public string? Unit { get; init; }
+}
+
+/// <summary>
+/// The Linux and macOS half of a detached start, decided from what the machine has. Nothing here starts a process, so every
+/// case (a scope or not, setsid or not, nice and ionice present or not, output or not) is tested on any OS by its argv.
+/// </summary>
+internal static class DetachedUnixPlanner
+{
+    /// <summary>Everything a plan can ask of the machine, probed once: the cheap lookups, and the scope only when <paramref name="probeScope"/>.</summary>
+    internal static DetachedUnixTools Probe(IUnixTools tools, ContainmentOsKind os, bool probeScope)
+    {
+        if (os == ContainmentOsKind.MacOS)
+        {
+            return new DetachedUnixTools
+            {
+                Os = os,
+                Taskpolicy = tools.FileExists("/usr/sbin/taskpolicy") || tools.OnPath("taskpolicy"),
+                Bash = Bash(tools),
+            };
+        }
+        var (works, reason) = probeScope ? UnixProbe.ScopeProbe(tools) : (false, null);
+        return new DetachedUnixTools
+        {
+            Os = os,
+            Setsid = tools.OnPath("setsid"),
+            Nice = tools.OnPath("nice"),
+            Ionice = tools.OnPath("ionice"),
+            Bash = Bash(tools),
+            ScopeWorks = works,
+            ScopeReason = reason,
+        };
+    }
+
+    private static string? Bash(IUnixTools tools) => new[] { "/bin/bash", "/usr/bin/bash" }.FirstOrDefault(tools.FileExists);
+
+    /// <summary>The scope unit's name: the group's with every character systemd does not allow in one made an underscore.</summary>
+    internal static string ScopeUnit(string group) =>
+        string.Concat(group.Select(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or ':' ? c : '_'));
+
+    /// <summary>
+    /// Closes every descriptor above 2 (a started process keeps its stdio and nothing else the node held open without
+    /// close-on-exec). dash takes only single-digit descriptors in a redirection, so any number needs bash; without bash 3 to 9 go.
+    /// </summary>
+    internal const string CloseAllDescriptors =
+        "for f in /proc/self/fd/* /dev/fd/*; do n=${f##*/}; case $n in ''|*[!0-9]*) continue;; esac; [ \"$n\" -gt 2 ] && eval \"exec $n>&-\"; done 2>/dev/null";
+
+    internal const string CloseLowDescriptors = "for n in 3 4 5 6 7 8 9; do eval \"exec $n>&-\"; done";
+
+    /// <summary>
+    /// The prelude's script. The output path and the command arrive as positional parameters ($1, then the command and its
+    /// arguments), never inside this text, so nothing a caller passes is ever read as shell.
+    /// </summary>
+    internal static string Prelude(bool bash) =>
+        $"out=$1; shift; {(bash ? CloseAllDescriptors : CloseLowDescriptors)}; exec </dev/null >\"$out\" 2>&1; exec \"$@\"";
+
+    internal static DetachedUnixPlan Plan(DetachedOptions options, DetachedUnixTools tools, string path, IReadOnlyList<string> arguments)
+    {
+        if (!options.AsksAnything)
+        {
+            return new DetachedUnixPlan { Program = path, Arguments = [.. arguments], Report = new DetachedReport { Outcomes = [] } };
+        }
+        return tools.Os == ContainmentOsKind.MacOS ? PlanMac(options, tools, path, arguments) : PlanLinux(options, tools, path, arguments);
+    }
+
+    private static DetachedUnixPlan PlanLinux(DetachedOptions options, DetachedUnixTools tools, string path, IReadOnlyList<string> arguments)
+    {
+        var outcomes = ImmutableArray.CreateBuilder<DetachedOutcome>();
+        var argv = ImmutableArray.CreateBuilder<string>();
+        string? unit = null;
+        var scoped = options.GroupName is not null && tools.ScopeWorks;
+        if (scoped)
+        {
+            unit = ScopeUnit(options.GroupName!);
+            argv.AddRange("systemd-run", "--user", "--scope", "--quiet", "--collect", $"--unit={unit}");
+        }
+        if (tools.Setsid)
+        {
+            argv.Add("setsid");
+            outcomes.Add(DetachedOutcome.Applied(DetachedHold.Breakaway, "started in a session of its own"));
+        }
+        else
+        {
+            outcomes.Add(DetachedOutcome.NotApplied(DetachedHold.Breakaway, "setsid is not installed, so the process shares the client's session"));
+        }
+
+        if (options.Priority != DetachedPriority.Normal)
+        {
+            var idle = options.Priority == DetachedPriority.Idle;
+            if (tools.Nice)
+            {
+                argv.AddRange("nice", "-n", idle ? "19" : "10");
+                if (idle && tools.Ionice)
+                {
+                    argv.AddRange("ionice", "-c3");
+                }
+                outcomes.Add(DetachedOutcome.Applied(DetachedHold.Priority, (idle, tools.Ionice) switch
+                {
+                    (true, true) => "nice 19 and the idle I/O class, inherited by everything it starts; a nice only ever lowers",
+                    (true, false) => "nice 19, inherited by everything it starts; ionice is not installed, so the I/O class is unchanged",
+                    _ => "nice 10, inherited by everything it starts; a nice only ever lowers",
+                }));
+            }
+            else
+            {
+                outcomes.Add(DetachedOutcome.NotAvailable(DetachedHold.Priority, "nice is not installed"));
+            }
+        }
+
+        if (options.GroupName is { } group)
+        {
+            if (scoped)
+            {
+                outcomes.Add(DetachedOutcome.Applied(DetachedHold.Scope, $"scope \"{unit}.scope\" in the user's systemd manager"));
+                outcomes.Add(DetachedOutcome.Applied(DetachedHold.Group, $"scope unit \"{unit}.scope\" takes the whole tree"));
+            }
+            else
+            {
+                var reason = tools.ScopeReason ?? "no systemd scope could be made";
+                outcomes.Add(DetachedOutcome.NotAvailable(DetachedHold.Scope, reason));
+                outcomes.Add(tools.Setsid
+                    ? DetachedOutcome.Applied(DetachedHold.Group, $"\"{group}\" is the session's process group, ended by the started process id; there is no scope")
+                    : DetachedOutcome.NotAvailable(DetachedHold.Group, $"neither a scope ({reason}) nor setsid is here, so nothing can end the tree as one"));
+            }
+        }
+
+        AddCommand(options, tools, path, arguments, argv, outcomes);
+        return new DetachedUnixPlan { Program = argv[0], Arguments = [.. argv.Skip(1)], Report = new DetachedReport { Outcomes = outcomes.ToImmutable() }, Unit = unit };
+    }
+
+    private static DetachedUnixPlan PlanMac(DetachedOptions options, DetachedUnixTools tools, string path, IReadOnlyList<string> arguments)
+    {
+        var outcomes = ImmutableArray.CreateBuilder<DetachedOutcome>();
+        var argv = ImmutableArray.CreateBuilder<string>();
+        outcomes.Add(DetachedOutcome.Applied(DetachedHold.Breakaway, "a Unix child outlives its parent; there is no job to break away from"));
+        if (options.Priority != DetachedPriority.Normal)
+        {
+            if (tools.Taskpolicy)
+            {
+                argv.AddRange("taskpolicy", "-b");
+                outcomes.Add(DetachedOutcome.Applied(DetachedHold.Priority, "taskpolicy -b (background), inherited by everything it starts; macOS has one background level for Idle and BelowNormal"));
+            }
+            else
+            {
+                outcomes.Add(DetachedOutcome.NotAvailable(DetachedHold.Priority, "taskpolicy is not installed"));
+            }
+        }
+        if (options.GroupName is not null)
+        {
+            outcomes.Add(DetachedOutcome.NotAvailable(DetachedHold.Group, "macOS has no setsid tool and no scope, so there is no group to end by name"));
+        }
+
+        AddCommand(options, tools, path, arguments, argv, outcomes);
+        return new DetachedUnixPlan { Program = argv[0], Arguments = [.. argv.Skip(1)], Report = new DetachedReport { Outcomes = outcomes.ToImmutable() } };
+    }
+
+    /// <summary>The output prelude when output is asked, then the command, each passed as an argument of the one before it.</summary>
+    private static void AddCommand(DetachedOptions options, DetachedUnixTools tools, string path, IReadOnlyList<string> arguments,
+        ImmutableArray<string>.Builder argv, ImmutableArray<DetachedOutcome>.Builder outcomes)
+    {
+        if (options.OutputPath is { } output)
+        {
+            var bash = tools.Bash is not null;
+            argv.AddRange(tools.Bash ?? "/bin/sh", "-c", Prelude(bash), "sh", output);
+            outcomes.Add(DetachedOutcome.Applied(DetachedHold.Output,
+                $"stdout and stderr go to {output}; stdin is /dev/null; descriptors {(bash ? "above 2" : "3 to 9")} are closed"));
+        }
+        argv.Add(path);
+        argv.AddRange(arguments);
+    }
+
+    /// <summary>
+    /// Ends a group from any process, through the tools: the scope unit first, then (when a process id was given) the process
+    /// group the session's leader made. False when neither found anything. macOS has neither, so it is false.
+    /// </summary>
+    internal static bool EndGroup(IUnixTools tools, ContainmentOsKind os, string name, int? processId)
+    {
+        if (os == ContainmentOsKind.MacOS)
+        {
+            return false;
+        }
+        if (tools.Run("systemctl", "--user", "kill", "--signal=KILL", $"{ScopeUnit(name)}.scope") is { Started: true, ExitCode: 0 })
+        {
+            return true;
+        }
+        // Process ids 0 and 1 would name this process's own group and every process (kill -1): never sent.
+        return processId is > 1 and var pid
+            && tools.Run("kill", "-KILL", "--", $"-{pid}") is { Started: true, ExitCode: 0 };
+    }
+}

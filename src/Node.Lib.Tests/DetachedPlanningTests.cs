@@ -336,4 +336,266 @@ public sealed class DetachedPlanningTests
         Should.Throw<ArgumentException>(() => new DetachedOptions { OutputPath = "" }.Validate());
         Should.Throw<ArgumentOutOfRangeException>(() => new DetachedOptions { Priority = (DetachedPriority)9 }.Validate());
     }
+
+    // ---- Linux and macOS: the argv and the report, through a fake IUnixTools ----
+
+    private static readonly string[] Command = ["/opt/app/run", "--flag", "a b; rm -rf /", "$(x)"];
+
+    private static FakeTools Linux(bool systemdRun = true, bool setsid = true, bool nice = true, bool ionice = true, bool bash = true, bool scope = true)
+    {
+        var tools = new FakeTools { Path = [] };
+        if (systemdRun) { tools.Path.Add("systemd-run"); }
+        if (setsid) { tools.Path.Add("setsid"); }
+        if (nice) { tools.Path.Add("nice"); }
+        if (ionice) { tools.Path.Add("ionice"); }
+        if (bash) { tools.Files.Add("/bin/bash"); }
+        if (!scope)
+        {
+            tools.Results["systemd-run --user --scope --quiet true"] = new(true, 1, "Failed to connect to bus: No medium found\n");
+        }
+        return tools;
+    }
+
+    private static DetachedUnixPlan PlanLinux(DetachedOptions options, FakeTools tools, bool probeScope = true) =>
+        DetachedUnixPlanner.Plan(options, DetachedUnixPlanner.Probe(tools, ContainmentOsKind.Linux, probeScope), Command[0], Command[1..]);
+
+    private static string[] Argv(DetachedUnixPlan plan) => [plan.Program, .. plan.Arguments];
+
+    [Fact]
+    public void WithNoOptionTheArgvIsTheCommandAloneOnEveryUnix()
+    {
+        foreach (var os in new[] { ContainmentOsKind.Linux, ContainmentOsKind.MacOS })
+        {
+            var plan = DetachedUnixPlanner.Plan(Plain, DetachedUnixPlanner.Probe(Linux(), os, false), Command[0], Command[1..]);
+            Argv(plan).ShouldBe(Command);
+            plan.Report.Outcomes.ShouldBeEmpty();
+        }
+    }
+
+    [Fact]
+    public void LinuxIdleIsSetsidNiceNineteenAndIoniceThenTheCommand()
+    {
+        var plan = PlanLinux(Idle, Linux());
+        Argv(plan).ShouldBe(["setsid", "nice", "-n", "19", "ionice", "-c3", .. Command]);
+        plan.Report.Of(DetachedHold.Priority)!.Status.ShouldBe(LimitStatus.Applied);
+        plan.Report.Of(DetachedHold.Breakaway)!.Status.ShouldBe(LimitStatus.Applied);
+        plan.Report.Of(DetachedHold.Scope).ShouldBeNull("no group was asked, so no scope is");
+    }
+
+    [Fact]
+    public void LinuxBelowNormalIsNiceTenAndNoIonice()
+    {
+        Argv(PlanLinux(Below, Linux())).ShouldBe(["setsid", "nice", "-n", "10", .. Command]);
+    }
+
+    [Fact]
+    public void WithoutNiceThePriorityIsNotAvailableAndWithoutIoniceItIsCpuOnly()
+    {
+        var noNice = PlanLinux(Idle, Linux(nice: false));
+        Argv(noNice).ShouldBe(["setsid", .. Command]);
+        noNice.Report.Of(DetachedHold.Priority)!.Status.ShouldBe(LimitStatus.NotAvailable);
+        noNice.Report.Of(DetachedHold.Priority)!.Reason!.ShouldContain("nice is not installed");
+
+        var noIonice = PlanLinux(Idle, Linux(ionice: false));
+        Argv(noIonice).ShouldBe(["setsid", "nice", "-n", "19", .. Command]);
+        noIonice.Report.Of(DetachedHold.Priority)!.Status.ShouldBe(LimitStatus.Applied);
+        noIonice.Report.Of(DetachedHold.Priority)!.Reason!.ShouldContain("ionice is not installed");
+    }
+
+    [Fact]
+    public void AGroupWithAScopeRunsUnderSystemdRunNamedAfterTheGroup()
+    {
+        var plan = PlanLinux(new DetachedOptions { GroupName = "my group/1", Priority = DetachedPriority.Idle }, Linux());
+        Argv(plan).ShouldBe(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit=my_group_1",
+            "setsid", "nice", "-n", "19", "ionice", "-c3", .. Command]);
+        plan.Unit.ShouldBe("my_group_1");
+        plan.Report.Of(DetachedHold.Scope)!.Status.ShouldBe(LimitStatus.Applied);
+        plan.Report.Of(DetachedHold.Group)!.Status.ShouldBe(LimitStatus.Applied);
+    }
+
+    [Theory]
+    [InlineData("plain-name_1.x:y", "plain-name_1.x:y")]
+    [InlineData("a b", "a_b")]
+    [InlineData("a/b\\c@d", "a_b_c_d")]
+    [InlineData("naïve", "na_ve")]
+    public void TheScopeUnitMakesEveryCharacterSystemdDoesNotAllowAnUnderscore(string group, string unit) =>
+        DetachedUnixPlanner.ScopeUnit(group).ShouldBe(unit);
+
+    [Fact]
+    public void WithNoUserManagerTheScopeIsNotAvailableWithTheProbesReasonAndTheGroupFallsBackToTheSession()
+    {
+        var plan = PlanLinux(Group, Linux(scope: false));
+        Argv(plan).ShouldBe(["setsid", .. Command], "no systemd-run in the argv when no scope works");
+        plan.Unit.ShouldBeNull();
+        var scope = plan.Report.Of(DetachedHold.Scope)!;
+        scope.Status.ShouldBe(LimitStatus.NotAvailable);
+        scope.Reason!.ShouldContain("Failed to connect to bus");
+        plan.Report.Of(DetachedHold.Group)!.Status.ShouldBe(LimitStatus.Applied);
+        plan.Report.Of(DetachedHold.Group)!.Reason!.ShouldContain("process group");
+    }
+
+    [Fact]
+    public void WithoutSystemdRunTheScopeReasonSaysSo()
+    {
+        var plan = PlanLinux(Group, Linux(systemdRun: false));
+        plan.Report.Of(DetachedHold.Scope)!.Reason.ShouldBe("systemd-run is not installed");
+    }
+
+    [Fact]
+    public void WithoutSetsidAndWithoutAScopeTheGroupIsNotAvailableAndBreakawayIsNotApplied()
+    {
+        var plan = PlanLinux(Group, Linux(setsid: false, scope: false));
+        Argv(plan).ShouldBe(Command);
+        plan.Report.Of(DetachedHold.Group)!.Status.ShouldBe(LimitStatus.NotAvailable);
+        plan.Report.Of(DetachedHold.Breakaway)!.Status.ShouldBe(LimitStatus.NotApplied);
+    }
+
+    [Fact]
+    public void WithoutSetsidAScopeStillTakesTheGroup()
+    {
+        Argv(PlanLinux(Group, Linux(setsid: false))).ShouldBe(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit=g", .. Command]);
+    }
+
+    [Fact]
+    public void TheScopeIsProbedOnlyWhenAGroupIsAsked()
+    {
+        var tools = Linux();
+        DetachedUnixPlanner.Probe(tools, ContainmentOsKind.Linux, probeScope: false).ScopeWorks.ShouldBeFalse();
+        tools.Ran.ShouldBeEmpty();
+        DetachedUnixPlanner.Probe(tools, ContainmentOsKind.Linux, probeScope: true).ScopeWorks.ShouldBeTrue();
+        tools.Ran.ShouldBe(["systemd-run --user --scope --quiet true"]);
+    }
+
+    [Fact]
+    public void OutputAddsABashPreludeWithTheFileAndTheCommandAsArguments()
+    {
+        var plan = PlanLinux(new DetachedOptions { OutputPath = "/tmp/out; evil.log" }, Linux());
+        var argv = Argv(plan);
+        argv.Take(5).ShouldBe(["setsid", "/bin/bash", "-c", DetachedUnixPlanner.Prelude(bash: true), "sh"]);
+        argv.Skip(5).ShouldBe(["/tmp/out; evil.log", .. Command]);
+        argv[3].ShouldContain("/proc/self/fd/*");
+        argv[3].ShouldContain("exec </dev/null >\"$out\" 2>&1; exec \"$@\"");
+        plan.Report.Of(DetachedHold.Output)!.Status.ShouldBe(LimitStatus.Applied);
+    }
+
+    [Fact]
+    public void WithoutBashThePreludeIsPlainShClosingDescriptorsThreeToNine()
+    {
+        var argv = Argv(PlanLinux(Output, Linux(bash: false)));
+        argv.Skip(1).Take(2).ShouldBe(["/bin/sh", "-c"]);
+        argv[3].ShouldContain("3 4 5 6 7 8 9");
+        argv[3].ShouldNotContain("/proc/self/fd");
+    }
+
+    [Fact]
+    public void TheCommandAndItsArgumentsAreNeverSplicedIntoShellText()
+    {
+        var plan = PlanLinux(new DetachedOptions { OutputPath = "o.log", Priority = DetachedPriority.Idle, GroupName = "g" }, Linux());
+        var argv = Argv(plan);
+        foreach (var part in Command.Append("o.log"))
+        {
+            argv.ShouldContain(part, "each is its own argument");
+            argv.Where(a => a != part && a.Contains(part)).ShouldBeEmpty("and appears in no other argument, the shell script included");
+        }
+        DetachedUnixPlanner.Prelude(true).ShouldNotContain("opt");
+    }
+
+    [Fact]
+    public void EveryWrapperComesInPilotsOrderScopeSetsidNiceIoniceShellCommand()
+    {
+        var argv = Argv(PlanLinux(new DetachedOptions { GroupName = "g", Priority = DetachedPriority.Idle, OutputPath = "o" }, Linux()));
+        string[] expected = ["systemd-run", "setsid", "nice", "ionice", "/bin/bash", "/opt/app/run"];
+        expected.Select(e => Array.IndexOf(argv, e)).ShouldBe(expected.Select(e => Array.IndexOf(argv, e)).Order());
+        expected.ShouldAllBe(e => Array.IndexOf(argv, e) >= 0);
+    }
+
+    [Fact]
+    public void MacTakesTaskpolicyForEitherPriorityAndHasNoGroup()
+    {
+        var tools = new FakeTools { Path = ["taskpolicy"] };
+        foreach (var priority in new[] { DetachedPriority.Idle, DetachedPriority.BelowNormal })
+        {
+            var plan = DetachedUnixPlanner.Plan(new DetachedOptions { Priority = priority, GroupName = "g" },
+                DetachedUnixPlanner.Probe(tools, ContainmentOsKind.MacOS, true), Command[0], Command[1..]);
+            Argv(plan).ShouldBe(["taskpolicy", "-b", .. Command]);
+            plan.Report.Of(DetachedHold.Priority)!.Status.ShouldBe(LimitStatus.Applied);
+            plan.Report.Of(DetachedHold.Group)!.Status.ShouldBe(LimitStatus.NotAvailable);
+        }
+        tools.Ran.ShouldBeEmpty("macOS runs no probe tool");
+    }
+
+    [Fact]
+    public void MacWithoutTaskpolicyIsNotAvailableAndOutputStillGoesThroughThePrelude()
+    {
+        var plan = DetachedUnixPlanner.Plan(new DetachedOptions { Priority = DetachedPriority.Idle, OutputPath = "o" },
+            DetachedUnixPlanner.Probe(new FakeTools { Path = [] }, ContainmentOsKind.MacOS, false), Command[0], Command[1..]);
+        plan.Report.Of(DetachedHold.Priority)!.Status.ShouldBe(LimitStatus.NotAvailable);
+        Argv(plan).Take(3).ShouldBe(["/bin/sh", "-c", DetachedUnixPlanner.Prelude(bash: false)]);
+    }
+
+    [Fact]
+    public void TheScopeProbeKeepsItsOutputAsTheReason()
+    {
+        UnixProbe.ScopeProbe(new FakeTools { Path = [] }).ShouldBe((false, "systemd-run is not installed"));
+        var failed = new FakeTools { Results = { ["systemd-run --user --scope --quiet true"] = new(true, 1, "no bus\n") } };
+        UnixProbe.ScopeProbe(failed).Reason.ShouldBe("systemd-run --user --scope failed (exit code 1): no bus");
+        var cannotStart = new FakeTools { Results = { ["systemd-run --user --scope --quiet true"] = new(false, -1, "denied") } };
+        UnixProbe.ScopeProbe(cannotStart).Reason.ShouldBe("systemd-run could not be started: denied");
+        UnixProbe.ScopeProbe(new FakeTools()).ShouldBe((true, null));
+    }
+
+    // ---- Ending a group on Unix ----
+
+    private static FakeTools Ends(params (string Line, int Exit)[] results)
+    {
+        var tools = new FakeTools();
+        foreach (var (line, exit) in results)
+        {
+            tools.Results[line] = new ToolResult(true, exit, "");
+        }
+        return tools;
+    }
+
+    [Fact]
+    public void EndingAGroupKillsItsScopeUnitFirstAndStopsThere()
+    {
+        var tools = Ends(("systemctl --user kill --signal=KILL my_group.scope", 0));
+        DetachedUnixPlanner.EndGroup(tools, ContainmentOsKind.Linux, "my group", 4242).ShouldBeTrue();
+        tools.Ran.ShouldBe(["systemctl --user kill --signal=KILL my_group.scope"]);
+    }
+
+    [Fact]
+    public void WithNoScopeUnitTheProcessGroupOfThePidIsKilled()
+    {
+        var tools = Ends(("systemctl --user kill --signal=KILL g.scope", 5), ("kill -KILL -- -4242", 0));
+        DetachedUnixPlanner.EndGroup(tools, ContainmentOsKind.Linux, "g", 4242).ShouldBeTrue();
+        tools.Ran.ShouldBe(["systemctl --user kill --signal=KILL g.scope", "kill -KILL -- -4242"]);
+    }
+
+    [Fact]
+    public void WhenNeitherIsThereEndingAGroupIsFalse()
+    {
+        var tools = Ends(("systemctl --user kill --signal=KILL g.scope", 5), ("kill -KILL -- -4242", 1));
+        DetachedUnixPlanner.EndGroup(tools, ContainmentOsKind.Linux, "g", 4242).ShouldBeFalse();
+        DetachedUnixPlanner.EndGroup(Ends(("systemctl --user kill --signal=KILL g.scope", 5)), ContainmentOsKind.Linux, "g", null).ShouldBeFalse();
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(-5)]
+    public void AProcessIdThatCouldNameEveryProcessIsNeverKilledAsAGroup(int pid)
+    {
+        var tools = Ends(("systemctl --user kill --signal=KILL g.scope", 5), ($"kill -KILL -- -{pid}", 0));
+        DetachedUnixPlanner.EndGroup(tools, ContainmentOsKind.Linux, "g", pid).ShouldBeFalse();
+        tools.Ran.ShouldNotContain(r => r.StartsWith("kill ", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void OnMacOSEndingAGroupRunsNothingAndIsFalse()
+    {
+        var tools = Ends(("systemctl --user kill --signal=KILL g.scope", 0));
+        DetachedUnixPlanner.EndGroup(tools, ContainmentOsKind.MacOS, "g", 4242).ShouldBeFalse();
+        tools.Ran.ShouldBeEmpty();
+    }
 }
