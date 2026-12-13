@@ -241,7 +241,7 @@ public sealed partial class DetachedProcess
     [SupportedOSPlatform("windows")]
     private static unsafe bool TryCreate(string commandLine, string environmentBlock, string workingDirectory, uint flags, nint nul, nint file, out ProcessInformation info, out int error)
     {
-        var startup = new StartupInfoEx { Info = { Size = sizeof(StartupInfo) } };
+        var startup = new StartupInfoEx { Info = { Size = (flags & DetachedPlanning.ExtendedStartupInfoPresent) != 0 ? sizeof(StartupInfoEx) : sizeof(StartupInfo) } };
         // CreateProcessW may write to the command line, so it gets a copy of its own.
         var line = (commandLine + '\0').ToCharArray();
         nint attributes = 0;
@@ -268,7 +268,6 @@ public sealed partial class DetachedProcess
                 startup.Info.StdInput = nul;
                 startup.Info.StdOutput = file;
                 startup.Info.StdError = file;
-                startup.Info.Size = sizeof(StartupInfoEx);
                 flags |= DetachedPlanning.ExtendedStartupInfoPresent;
             }
 
