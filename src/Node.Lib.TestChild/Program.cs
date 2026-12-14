@@ -149,8 +149,14 @@ static int Orphan(int seconds)
     using var middle = Process.Start(start)!;
     // One line only: the leaf inherits the pipe's write end, so reading to the end would wait for the leaf.
     var line = middle.StandardOutput.ReadLine();
-    if (!middle.WaitForExit(TimeSpan.FromSeconds(20)) || !int.TryParse(line, out var leaf))
+    if (!middle.WaitForExit(TimeSpan.FromSeconds(20)))
     {
+        Console.Error.WriteLine("orphan: the middle process did not exit within 20 seconds");
+        return 3;
+    }
+    if (!int.TryParse(line, out var leaf))
+    {
+        Console.Error.WriteLine($"orphan: the middle process did not print the leaf's process id (it printed {(line is null ? "nothing" : $"\"{line}\"")}, exit code {middle.ExitCode})");
         return 3;
     }
     Console.Out.WriteLine(Environment.ProcessId);

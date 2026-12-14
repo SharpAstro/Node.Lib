@@ -177,7 +177,7 @@ public sealed record DetachedGroupMembers
     public string? Reason { get; init; }
 
     /// <summary>True when <paramref name="processId"/> is one of the members.</summary>
-    public bool Contains(int processId) => ProcessIds.BinarySearch(processId) >= 0;
+    public bool Contains(int processId) => ProcessIds.Contains(processId);
 
     /// <summary>A line an app can show, such as "group found: 3 processes (12, 40, 77)".</summary>
     public override string ToString()

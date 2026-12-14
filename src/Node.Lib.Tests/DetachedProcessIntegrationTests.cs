@@ -512,6 +512,11 @@ public sealed class DetachedProcessIntegrationTests
             members.Contains(childId).ShouldBeTrue();
             members.Contains(leafId).ShouldBeTrue("the leaf's parent exited, and it is still in the process group");
 
+            // Under a name no scope has, only the process group can answer: the path this test is named for.
+            var byGroupOnly = DetachedProcess.ReadGroup($"node-lib-test-{Guid.NewGuid():N}", detached.Id);
+            byGroupOnly.Found.ShouldBeTrue(byGroupOnly.ToString());
+            byGroupOnly.Contains(leafId).ShouldBeTrue("the process group alone holds the orphaned leaf");
+
             var (exit, ids) = await RunReadGroup(group, detached.Id);
             exit.ShouldBe(0, "read-group reports the group found");
             ids.ShouldContain(leafId);

@@ -189,6 +189,18 @@ internal static class DetachedPlanning
     internal static int AssignedProcessCount(ReadOnlySpan<byte> buffer) =>
         buffer.Length < 4 ? 0 : (int)Math.Min(System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(buffer), int.MaxValue);
 
+    /// <summary>True when a buffer lists as many ids as the job says it holds (a list shorter than NumberOfAssignedProcesses is partial).</summary>
+    internal static bool IsCompleteIdList(ReadOnlySpan<byte> buffer, int pointerSize)
+    {
+        if (buffer.Length < ProcessIdListOffset)
+        {
+            return false;
+        }
+        var assigned = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(buffer);
+        var listed = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(buffer[4..]);
+        return listed >= assigned && (buffer.Length - ProcessIdListOffset) / pointerSize >= listed;
+    }
+
     /// <summary>
     /// The ids in a JOBOBJECT_BASIC_PROCESS_ID_LIST buffer (NumberOfAssignedProcesses, NumberOfProcessIdsInList, then
     /// ULONG_PTR ids from offset 8), sorted and distinct, for the given pointer size (4 or 8). A buffer shorter than its
@@ -463,7 +475,8 @@ internal static class DetachedUnixPlanner
     /// <summary>
     /// Reads a group's members through the tools. Linux: the scope's cgroup.procs (the scope unit's ControlGroup, under the v2
     /// root, then the v1 and hybrid ones) and, for a process id above 1, the members of its process group (the session setsid
-    /// made), as their union, sorted and distinct. macOS has no group, so it runs nothing and is not found.
+    /// made), as their union, sorted and distinct. A process id alone finds a group whatever the name (a host with no systemd
+    /// has no scope to check the name against), and the reason says so. macOS has no group, so it runs nothing and is not found.
     /// </summary>
     internal static DetachedGroupMembers ReadGroup(IUnixTools tools, ContainmentOsKind os, string name, int? processId)
     {
@@ -547,7 +560,8 @@ internal static class DetachedUnixPlanner
         {
             Found = found,
             ProcessIds = [.. ids],
-            Reason = $"{scopeSaid}; {groupSaid}" + (found && ids.Count == 0 ? "; the scope holds no process" : ""),
+            Reason = $"{scopeSaid}; {groupSaid}" + (found && ids.Count == 0 ? "; the scope holds no process" : "")
+                + (!scopeRead && ids.Count > 0 ? "; found by process group alone, so the name was not checked" : ""),
         };
 
         static int? ProcessGroupOf(string stat)

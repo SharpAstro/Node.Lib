@@ -989,14 +989,22 @@ internal sealed partial class WindowsJob : IDisposable
                         code = Marshal.GetLastPInvokeError();
                     }
                 }
-                if (ok)
+                if (ok && DetachedPlanning.IsCompleteIdList(buffer, nint.Size))
                 {
                     return new DetachedGroupFacts { Opened = true, Queried = true, ProcessIds = DetachedPlanning.DecodeProcessIds(buffer, nint.Size) };
                 }
-                error = new Win32Exception(code).Message;
-                if (code != ErrorMoreData)
+                if (ok)
                 {
-                    break;
+                    // A success that lists fewer ids than the job holds is partial, not the answer: grow and ask again.
+                    error = "the job object's process list came back shorter than the job holds";
+                }
+                else
+                {
+                    error = new Win32Exception(code).Message;
+                    if (code != ErrorMoreData)
+                    {
+                        break;
+                    }
                 }
                 var assigned = DetachedPlanning.AssignedProcessCount(buffer);
                 buffer = new byte[DetachedPlanning.ProcessIdListOffset + nint.Size * (assigned + 16)];
