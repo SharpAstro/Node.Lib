@@ -93,7 +93,10 @@ public sealed partial class DetachedProcess : IDisposable
     /// list is what Windows returns for the job, which lists the processes assigned to it; a process in a job nested under it
     /// (a <see cref="ContainedProcess"/> started by the tree) is, by Windows' nesting rules, also a member of this one and is
     /// expected to be listed, but that case is not exercised by this library's tests. <paramref name="processId"/> is ignored on Windows.
-    /// Unix: not read yet; the answer is not found, with a reason saying so.
+    /// Linux: the union of the group's systemd scope (its cgroup.procs; a v2 scope's nested cgroups are not walked) and, when
+    /// <paramref name="processId"/> is above 1, the members of that process's process group (the session setsid made), which a
+    /// <see cref="ContainedProcess"/> under the tree keeps though it moves to a scope of its own. Found when either was read.
+    /// macOS has no group, so it is never found.
     /// </summary>
     public static DetachedGroupMembers ReadGroup(string name, int? processId = null)
     {

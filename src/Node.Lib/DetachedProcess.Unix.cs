@@ -48,7 +48,6 @@ public sealed partial class DetachedProcess
     private static bool TryEndGroupOnUnix(string name, int? processId) =>
         DetachedUnixPlanner.EndGroup(SystemTools, UnixOs, name, processId);
 
-    // A placeholder: the next leg reads the scope's cgroup.procs and the process group.
     private static DetachedGroupMembers ReadGroupOnUnix(string name, int? processId) =>
-        DetachedPlanning.UnixGroupNotRead();
+        DetachedUnixPlanner.ReadGroup(SystemTools, UnixOs, name, processId);
 }

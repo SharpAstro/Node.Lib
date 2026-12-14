@@ -49,6 +49,14 @@ env:
   # Not included: no macOS runner, so taskpolicy -b and the macOS argv are proved only through the fake; no group on macOS; no
   # SCHED_IDLE; Windows I/O priority is not lowered; the Linux scope needs a systemd user manager and says so when there is none.
   # Behaviour change: none for existing APIs (the 4-argument Start starts as before).
+  # 2.2: DetachedProcess.ReadGroup(name, processId = null) reads a named group's member process ids, so a consumer can tell a
+  # process belongs to a detached tree without walking its parent chain. Windows opens the job object by name and reads its
+  # process id list (a process whose parent exited still counts). Linux reads the group's systemd scope (its cgroup.procs) and,
+  # when a process id above 1 is given, the members of its process group (the session setsid made), as their union, sorted and
+  # distinct. macOS has no group and says so. It never throws for a missing group: Found is false and Reason says why.
+  # Not included: Windows cannot read a tree whose direct child exited, since the job's name dies with it; macOS has no group;
+  # a v2 scope's nested cgroups are not walked.
+  # Behaviour change: none for existing APIs; IUnixTools is internal.
   VERSION_REV: ${{ github.run_attempt }}
   VERSION_HASH: +${{ github.sha }}
   BUILD_CONF: Release

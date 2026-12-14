@@ -22,6 +22,9 @@ internal interface IUnixTools
     /// <summary>The text of a file, or null when it does not exist or cannot be read.</summary>
     string? ReadText(string path);
 
+    /// <summary>The names (not paths) of the entries under a directory, empty when it does not exist or cannot be read.</summary>
+    IReadOnlyList<string> ListDirectory(string path);
+
     /// <summary>Runs the tool to its end under a deadline and returns what it said; never waits on the clock in a loop.</summary>
     ToolResult Run(string tool, params string[] arguments);
 }
@@ -132,6 +135,18 @@ internal sealed class SystemUnixTools : IUnixTools
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return null;
+        }
+    }
+
+    public IReadOnlyList<string> ListDirectory(string path)
+    {
+        try
+        {
+            return [.. Directory.EnumerateFileSystemEntries(path).Select(Path.GetFileName).OfType<string>()];
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return [];
         }
     }
 

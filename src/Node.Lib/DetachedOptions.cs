@@ -34,6 +34,7 @@ public sealed record DetachedOptions
     /// handle copied into the child. Make it unique per tree. A second start under a name in use joins that group on Windows (a named job object); on Linux a second
     /// <c>systemd-run --unit</c> of the same name fails and the command never runs, and the report cannot tell. On Windows the name
     /// lives only as long as the handle in the direct child: if that child exits while a grandchild lives, <see cref="DetachedProcess.TryEndGroup"/> is false though the tree runs.
+    /// <see cref="DetachedProcess.ReadGroup"/> reads the members: on Windows the job's list (with the same limit), on Linux the scope and the process group of a process id given, on macOS none.
     /// </summary>
     public string? GroupName { get; init; }
 
