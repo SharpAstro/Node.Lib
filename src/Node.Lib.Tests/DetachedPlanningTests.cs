@@ -680,6 +680,33 @@ public sealed class DetachedPlanningTests
         Should.Throw<ArgumentOutOfRangeException>(() => DetachedPlanning.DecodeProcessIds(new byte[16], 2));
 
     [Fact]
+    public void AListShorterThanTheJobHoldsIsNotComplete()
+    {
+        DetachedPlanning.IsCompleteIdList(IdList(8, 3, 2, 5, 6), 8).ShouldBeFalse();
+        DetachedPlanning.IsCompleteIdList(IdList(8, 2, 2, 5, 6), 8).ShouldBeTrue();
+        DetachedPlanning.IsCompleteIdList(new byte[4], 8).ShouldBeFalse();
+    }
+
+    [Fact]
+    public void ContainsDoesNotRelyOnTheIdsBeingSorted()
+    {
+        var members = new DetachedGroupMembers { Found = true, ProcessIds = [9, 3, 7] };
+        members.Contains(3).ShouldBeTrue();
+        members.Contains(9).ShouldBeTrue();
+        members.Contains(4).ShouldBeFalse();
+    }
+
+    [Fact]
+    public void AProcessIdAloneFindsAGroupWhateverTheNameAndTheReasonSaysSo()
+    {
+        var tools = ScopeTools(cgroup: "");
+        Process(tools, 500, "500 (setsid) S 1 500 500 0 -1");
+        var members = DetachedUnixPlanner.ReadGroup(tools, ContainmentOsKind.Linux, "any-name", 500);
+        members.Found.ShouldBeTrue();
+        members.Reason.ShouldNotBeNull().ShouldContain("name was not checked");
+    }
+
+    [Fact]
     public void AJobThatCannotBeOpenedIsNotFoundWithItsReason()
     {
         var members = DetachedPlanning.WindowsGroupMembers(new DetachedGroupFacts { OpenError = "The system cannot find the file specified." });
