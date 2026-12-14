@@ -239,10 +239,6 @@ internal static class DetachedPlanning
             Reason = facts.ProcessIds.IsEmpty ? "the job object's process list is empty" : $"read the job object's process list ({facts.ProcessIds.Length} process{(facts.ProcessIds.Length == 1 ? "" : "es")})",
         };
     }
-
-    /// <summary>The Unix answer until it is read: not found, saying so.</summary>
-    internal static DetachedGroupMembers UnixGroupNotRead() =>
-        new() { Found = false, Reason = "a group's members are not read on this OS yet" };
 }
 
 /// <summary>What a Linux or macOS machine has for a detached start, found once per process through <see cref="IUnixTools"/>.</summary>
@@ -460,6 +456,111 @@ internal static class DetachedUnixPlanner
         }
         argv.Add(path);
         argv.AddRange(arguments);
+    }
+
+    private static readonly string[] CgroupRoots = ["/sys/fs/cgroup", "/sys/fs/cgroup/unified", "/sys/fs/cgroup/systemd"];
+
+    /// <summary>
+    /// Reads a group's members through the tools. Linux: the scope's cgroup.procs (the scope unit's ControlGroup, under the v2
+    /// root, then the v1 and hybrid ones) and, for a process id above 1, the members of its process group (the session setsid
+    /// made), as their union, sorted and distinct. macOS has no group, so it runs nothing and is not found.
+    /// </summary>
+    internal static DetachedGroupMembers ReadGroup(IUnixTools tools, ContainmentOsKind os, string name, int? processId)
+    {
+        if (os == ContainmentOsKind.MacOS)
+        {
+            return new DetachedGroupMembers { Found = false, Reason = "macOS has no group to read: no scope and no setsid" };
+        }
+
+        var ids = new SortedSet<int>();
+        var scopeRead = false;
+        var unit = $"{ScopeUnit(name)}.scope";
+        string scopeSaid;
+        var shown = tools.Run("systemctl", "--user", "show", "--property=ControlGroup", "--value", unit);
+        var cgroup = shown is { Started: true, ExitCode: 0 } ? shown.Output.Trim() : "";
+        if (!shown.Started)
+        {
+            scopeSaid = $"no scope read: systemctl could not be started ({shown.Output.Trim()})";
+        }
+        else if (shown.ExitCode != 0)
+        {
+            scopeSaid = $"no scope read: systemctl failed for {unit} (exit code {shown.ExitCode})";
+        }
+        else if (cgroup.Length == 0)
+        {
+            scopeSaid = $"no scope read: systemd has no scope unit {unit}";
+        }
+        else
+        {
+            string? procs = null;
+            string? readFrom = null;
+            foreach (var root in CgroupRoots)
+            {
+                var path = $"{root}{cgroup}/cgroup.procs";
+                if (tools.ReadText(path) is { } text)
+                {
+                    procs = text;
+                    readFrom = path;
+                    break;
+                }
+            }
+            if (procs is null)
+            {
+                scopeSaid = $"no scope read: {unit} is in cgroup {cgroup}, whose cgroup.procs could not be read";
+            }
+            else
+            {
+                scopeRead = true;
+                foreach (var line in procs.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    if (int.TryParse(line, out var id) && id > 0)
+                    {
+                        ids.Add(id);
+                    }
+                }
+                scopeSaid = $"read {readFrom} of {unit}";
+            }
+        }
+
+        // Process ids 0 and 1 would name this process's own group and every process: never read as a group.
+        var groupSaid = processId is null ? "no process id was given, so no process group was read"
+            : processId <= 1 ? "process ids 0 and 1 are never read as a process group"
+            : null;
+        if (processId is > 1 and var pid)
+        {
+            foreach (var entry in tools.ListDirectory("/proc"))
+            {
+                if (!int.TryParse(entry, out var id) || id <= 0 || tools.ReadText($"/proc/{id}/stat") is not { } stat)
+                {
+                    continue;
+                }
+                if (ProcessGroupOf(stat) == pid)
+                {
+                    ids.Add(id);
+                }
+            }
+            groupSaid = $"read the members of process group {pid} from /proc";
+        }
+
+        var found = scopeRead || ids.Count > 0;
+        return new DetachedGroupMembers
+        {
+            Found = found,
+            ProcessIds = [.. ids],
+            Reason = $"{scopeSaid}; {groupSaid}" + (found && ids.Count == 0 ? "; the scope holds no process" : ""),
+        };
+
+        static int? ProcessGroupOf(string stat)
+        {
+            // pgrp is the third field after the last ')' (state, ppid, pgrp), since comm may hold spaces and parentheses.
+            var close = stat.LastIndexOf(')');
+            if (close < 0)
+            {
+                return null;
+            }
+            var fields = stat[(close + 1)..].Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            return fields.Length > 2 && int.TryParse(fields[2], out var pgrp) ? pgrp : null;
+        }
     }
 
     /// <summary>

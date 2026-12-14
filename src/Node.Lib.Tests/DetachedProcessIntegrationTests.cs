@@ -179,9 +179,9 @@ public sealed class DetachedProcessIntegrationTests
     }
 
     /// <summary>Runs the test child and returns its exit code and the lines it wrote, under a deadline.</summary>
-    private static async Task<(int ExitCode, int[] Ids)> RunReadGroup(string group)
+    private static async Task<(int ExitCode, int[] Ids)> RunReadGroup(string group, int? processId = null)
     {
-        var start = RealChild.Child("read-group", group);
+        var start = processId is { } pid ? RealChild.Child("read-group", group, pid.ToString()) : RealChild.Child("read-group", group);
         start.RedirectStandardOutput = true;
         start.UseShellExecute = false;
         using var reader = Process.Start(start)!;
@@ -487,6 +487,78 @@ public sealed class DetachedProcessIntegrationTests
     {
         RealChild.NeedLinux();
         DetachedProcess.TryEndGroup($"node-lib-test-{Guid.NewGuid():N}").ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task OnLinuxALeafWhoseParentExitedIsStillAMemberOfTheProcessGroup()
+    {
+        RealChild.NeedLinux();
+        var file = TempFile();
+        var group = $"node-lib-test-{Guid.NewGuid():N}";
+        Process? leaf = null;
+        using var detached = Start(new DetachedOptions { GroupName = group, OutputPath = file }, "orphan", Seconds);
+        var child = detached.Process.ShouldNotBeNull();
+        try
+        {
+            NeedApplied(detached, DetachedHold.Group);
+            NeedApplied(detached, DetachedHold.Output);
+
+            var (childId, leafId) = await ReadPids(file);
+            leaf = Process.GetProcessById(leafId);
+            leaf.HasExited.ShouldBeFalse();
+
+            var members = DetachedProcess.ReadGroup(group, detached.Id);
+            members.Found.ShouldBeTrue(members.ToString());
+            members.Contains(childId).ShouldBeTrue();
+            members.Contains(leafId).ShouldBeTrue("the leaf's parent exited, and it is still in the process group");
+
+            var (exit, ids) = await RunReadGroup(group, detached.Id);
+            exit.ShouldBe(0, "read-group reports the group found");
+            ids.ShouldContain(leafId);
+        }
+        finally
+        {
+            DetachedProcess.TryEndGroup(group, detached.Id);
+            RealChild.KillQuietly(child);
+            if (leaf is not null)
+            {
+                RealChild.KillQuietly(leaf);
+                leaf.Dispose();
+            }
+            File.Delete(file);
+        }
+    }
+
+    [Fact]
+    public async Task OnLinuxAScopeIsReadByNameAloneWhenTheSystemCanMakeOne()
+    {
+        RealChild.NeedLinux();
+        var group = $"node-lib-test-{Guid.NewGuid():N}";
+        using var detached = Start(new DetachedOptions { GroupName = group }, "sleep", Seconds);
+        var child = detached.Process.ShouldNotBeNull();
+        try
+        {
+            NeedApplied(detached, DetachedHold.Scope);
+            await WaitUntilInScope(child.Id, group);
+            var members = DetachedProcess.ReadGroup(group);
+            members.Found.ShouldBeTrue(members.ToString());
+            members.Contains(child.Id).ShouldBeTrue();
+        }
+        finally
+        {
+            DetachedProcess.TryEndGroup(group, detached.Id);
+            RealChild.KillQuietly(child);
+        }
+    }
+
+    [Fact]
+    public void OnLinuxAGroupThatDoesNotExistIsNotFound()
+    {
+        RealChild.NeedLinux();
+        var members = DetachedProcess.ReadGroup($"node-lib-test-{Guid.NewGuid():N}");
+        members.Found.ShouldBeFalse();
+        members.ProcessIds.ShouldBeEmpty();
+        members.Reason.ShouldNotBeNullOrWhiteSpace();
     }
 
     [Fact]

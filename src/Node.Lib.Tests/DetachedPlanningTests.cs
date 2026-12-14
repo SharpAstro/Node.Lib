@@ -719,12 +719,124 @@ public sealed class DetachedPlanningTests
         members.Reason.ShouldNotBeNull().ShouldContain("empty");
     }
 
-    [Fact]
-    public void TheUnixPlaceholderIsNotFoundAndSaysItIsNotReadYet()
+    private const string Show = "systemctl --user show --property=ControlGroup --value g.scope";
+
+    private static FakeTools ScopeTools(string cgroup = "/user.slice/g.scope", string? procsPath = null, string? procs = null)
     {
-        var members = DetachedPlanning.UnixGroupNotRead();
+        var tools = new FakeTools();
+        tools.Results[Show] = new ToolResult(true, 0, cgroup + "\n");
+        if (procs is not null)
+        {
+            tools.Texts[procsPath ?? $"/sys/fs/cgroup{cgroup}/cgroup.procs"] = procs;
+        }
+        return tools;
+    }
+
+    private static void Process(FakeTools tools, int pid, string stat)
+    {
+        tools.Texts[$"/proc/{pid}/stat"] = stat;
+        tools.Directories["/proc"] = [.. tools.Directories.GetValueOrDefault("/proc") ?? [], pid.ToString()];
+    }
+
+    [Fact]
+    public void ALinuxScopeIsReadFromTheV2CgroupProcs()
+    {
+        var tools = ScopeTools(procs: "30\n10\n20\n");
+        var members = DetachedUnixPlanner.ReadGroup(tools, ContainmentOsKind.Linux, "g", null);
+        members.Found.ShouldBeTrue();
+        members.ProcessIds.ShouldBe([10, 20, 30]);
+        members.Reason.ShouldNotBeNull().ShouldContain("g.scope");
+        members.Reason.ShouldContain("/user.slice/g.scope");
+    }
+
+    [Fact]
+    public void AV1HostIsReadFromTheSystemdHierarchy()
+    {
+        var tools = ScopeTools(procsPath: "/sys/fs/cgroup/systemd/user.slice/g.scope/cgroup.procs", procs: "7\n");
+        var members = DetachedUnixPlanner.ReadGroup(tools, ContainmentOsKind.Linux, "g", null);
+        members.Found.ShouldBeTrue();
+        members.ProcessIds.ShouldBe([7]);
+    }
+
+    [Fact]
+    public void AnEmptyControlGroupIsNoScopeAndFallsToTheProcessGroup()
+    {
+        var tools = ScopeTools(cgroup: "");
+        Process(tools, 500, "500 (setsid) S 1 500 500 0 -1");
+        Process(tools, 501, "501 (child) S 500 500 500 0 -1");
+        Process(tools, 502, "502 (other) S 1 9 9 0 -1");
+        var members = DetachedUnixPlanner.ReadGroup(tools, ContainmentOsKind.Linux, "g", 500);
+        members.Found.ShouldBeTrue();
+        members.ProcessIds.ShouldBe([500, 501]);
+        members.Reason.ShouldNotBeNull().ShouldContain("no scope unit g.scope");
+    }
+
+    [Fact]
+    public void ACommWithSpacesAndParenthesesStillParsesTheProcessGroup()
+    {
+        var tools = ScopeTools(cgroup: "");
+        Process(tools, 600, "600 (a) b (c) S 1 600 600 0 -1");
+        DetachedUnixPlanner.ReadGroup(tools, ContainmentOsKind.Linux, "g", 600).ProcessIds.ShouldBe([600]);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void ProcessIdsZeroAndOneAreNeverReadAsAGroup(int pid)
+    {
+        var tools = ScopeTools(cgroup: "");
+        Process(tools, 1, "1 (init) S 0 1 1 0 -1");
+        var members = DetachedUnixPlanner.ReadGroup(tools, ContainmentOsKind.Linux, "g", pid);
         members.Found.ShouldBeFalse();
-        members.Reason.ShouldNotBeNull().ShouldContain("not read");
-        members.ToString().ShouldContain("group not found");
+        members.ProcessIds.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void AProcessThatVanishedBetweenTheListingAndTheReadIsSkipped()
+    {
+        var tools = ScopeTools(cgroup: "");
+        Process(tools, 700, "700 (a) S 1 700 700 0 -1");
+        tools.Directories["/proc"] = [.. tools.Directories["/proc"], "701", "self", "net"];
+        var members = DetachedUnixPlanner.ReadGroup(tools, ContainmentOsKind.Linux, "g", 700);
+        members.ProcessIds.ShouldBe([700]);
+    }
+
+    [Fact]
+    public void TheUnionOfScopeAndProcessGroupIsSortedAndDistinct()
+    {
+        var tools = ScopeTools(procs: "42\n7\n");
+        Process(tools, 7, "7 (a) S 1 7 7 0 -1");
+        Process(tools, 5, "5 (b) S 1 7 7 0 -1");
+        var members = DetachedUnixPlanner.ReadGroup(tools, ContainmentOsKind.Linux, "g", 7);
+        members.ProcessIds.ShouldBe([5, 7, 42]);
+    }
+
+    [Fact]
+    public void ASystemctlThatCannotStartStillReadsTheProcessGroupAndSaysWhyThereWasNoScope()
+    {
+        var tools = new FakeTools();
+        Process(tools, 800, "800 (a) S 1 800 800 0 -1");
+        var members = DetachedUnixPlanner.ReadGroup(tools, ContainmentOsKind.Linux, "g", 800);
+        members.Found.ShouldBeTrue();
+        members.ProcessIds.ShouldBe([800]);
+        members.Reason.ShouldNotBeNull().ShouldContain("systemctl could not be started");
+    }
+
+    [Fact]
+    public void ANamedGroupNothingKnowsIsNotFound()
+    {
+        var members = DetachedUnixPlanner.ReadGroup(new FakeTools(), ContainmentOsKind.Linux, "g", null);
+        members.Found.ShouldBeFalse();
+        members.Reason.ShouldNotBeNullOrWhiteSpace();
+    }
+
+    [Fact]
+    public void MacOsRunsNothingAndIsNotFound()
+    {
+        var tools = new FakeTools();
+        var members = DetachedUnixPlanner.ReadGroup(tools, ContainmentOsKind.MacOS, "g", 500);
+        members.Found.ShouldBeFalse();
+        members.Reason.ShouldNotBeNull().ShouldContain("macOS");
+        tools.Ran.ShouldBeEmpty();
     }
 }

@@ -14,11 +14,14 @@ internal sealed class FakeTools : IUnixTools
         ["setpriv --help"] = new(true, 0, "Usage: setpriv [options]\n --pdeathsig <keep|clear|<signame>>"),
     };
     public Dictionary<string, string> Texts { get; init; } = [];
+    public Dictionary<string, string[]> Directories { get; init; } = [];
     public List<string> Ran { get; } = [];
 
     public bool OnPath(string tool) => Path.Contains(tool);
     public bool FileExists(string path) => Files.Contains(path);
     public string? ReadText(string path) => Texts.GetValueOrDefault(path);
+
+    public IReadOnlyList<string> ListDirectory(string path) => Directories.GetValueOrDefault(path) ?? [];
 
     public ToolResult Run(string tool, params string[] arguments)
     {
