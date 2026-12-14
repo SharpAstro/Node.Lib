@@ -34,6 +34,9 @@ public sealed partial class DetachedProcess
     [SupportedOSPlatform("windows")]
     private static bool TryEndGroupOnWindows(string name) => WindowsJob.TryTerminateByName(name);
 
+    [SupportedOSPlatform("windows")]
+    private static DetachedGroupMembers ReadGroupOnWindows(string name) => DetachedPlanning.WindowsGroupMembers(WindowsJob.ReadMembers(name));
+
     /// <summary>
     /// Breaks away from the client's job, so a launcher or a terminal that kills its job on exit does not take the
     /// node with it; has no window; and starts a process group of its own, so a Ctrl+C in the client's console does

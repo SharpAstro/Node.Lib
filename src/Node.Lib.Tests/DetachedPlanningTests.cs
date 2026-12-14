@@ -623,4 +623,108 @@ public sealed class DetachedPlanningTests
         DetachedUnixPlanner.EndGroup(tools, ContainmentOsKind.MacOS, "g", 4242).ShouldBeFalse();
         tools.Ran.ShouldBeEmpty();
     }
+
+    // Reading a group's members
+
+    private static byte[] IdList(int pointerSize, uint assigned, uint listed, params ulong[] ids)
+    {
+        var buffer = new byte[8 + ids.Length * pointerSize];
+        BitConverter.TryWriteBytes(buffer.AsSpan(0), assigned);
+        BitConverter.TryWriteBytes(buffer.AsSpan(4), listed);
+        for (var i = 0; i < ids.Length; i++)
+        {
+            if (pointerSize == 8)
+            {
+                BitConverter.TryWriteBytes(buffer.AsSpan(8 + i * 8), ids[i]);
+            }
+            else
+            {
+                BitConverter.TryWriteBytes(buffer.AsSpan(8 + i * 4), (uint)ids[i]);
+            }
+        }
+        return buffer;
+    }
+
+    [Theory]
+    [InlineData(4)]
+    [InlineData(8)]
+    public void AnIdListIsDecodedSortedAndDistinctForEitherPointerSize(int pointerSize)
+    {
+        var buffer = IdList(pointerSize, 4, 4, 300, 7, 300, 42);
+        DetachedPlanning.DecodeProcessIds(buffer, pointerSize).ShouldBe([7, 42, 300]);
+        DetachedPlanning.AssignedProcessCount(buffer).ShouldBe(4);
+    }
+
+    [Theory]
+    [InlineData(4)]
+    [InlineData(8)]
+    public void ATruncatedIdListYieldsOnlyTheIdsItHolds(int pointerSize)
+    {
+        // The header claims 5 listed, the buffer holds 2; and a count larger than the buffer never reads past it.
+        DetachedPlanning.DecodeProcessIds(IdList(pointerSize, 9, 5, 11, 12), pointerSize).ShouldBe([11, 12]);
+        var cut = IdList(pointerSize, 2, 2, 11, 12)[..^1];
+        DetachedPlanning.DecodeProcessIds(cut, pointerSize).ShouldBe([11]);
+    }
+
+    [Fact]
+    public void AShortOrEmptyBufferDecodesToNothing()
+    {
+        DetachedPlanning.DecodeProcessIds([], 8).ShouldBeEmpty();
+        DetachedPlanning.DecodeProcessIds(new byte[7], 8).ShouldBeEmpty();
+        DetachedPlanning.DecodeProcessIds(IdList(8, 0, 0), 8).ShouldBeEmpty();
+        DetachedPlanning.AssignedProcessCount(new byte[3]).ShouldBe(0);
+    }
+
+    [Fact]
+    public void APointerSizeThatIsNotFourOrEightIsRefused() =>
+        Should.Throw<ArgumentOutOfRangeException>(() => DetachedPlanning.DecodeProcessIds(new byte[16], 2));
+
+    [Fact]
+    public void AJobThatCannotBeOpenedIsNotFoundWithItsReason()
+    {
+        var members = DetachedPlanning.WindowsGroupMembers(new DetachedGroupFacts { OpenError = "The system cannot find the file specified." });
+        members.Found.ShouldBeFalse();
+        members.ProcessIds.ShouldBeEmpty();
+        members.Reason.ShouldNotBeNull().ShouldContain("could not be opened");
+        members.Reason.ShouldContain("cannot find the file");
+        members.Contains(1).ShouldBeFalse();
+    }
+
+    [Fact]
+    public void AJobWhoseListWasRefusedIsNotFoundWithItsReason()
+    {
+        var members = DetachedPlanning.WindowsGroupMembers(new DetachedGroupFacts { Opened = true, QueryError = "Access is denied." });
+        members.Found.ShouldBeFalse();
+        members.Reason.ShouldNotBeNull().ShouldContain("could not be read");
+        members.Reason.ShouldContain("Access is denied.");
+    }
+
+    [Fact]
+    public void AJobWhoseIdsWereReadIsFoundAndContainsThem()
+    {
+        var members = DetachedPlanning.WindowsGroupMembers(new DetachedGroupFacts { Opened = true, Queried = true, ProcessIds = [5, 9] });
+        members.Found.ShouldBeTrue();
+        members.ProcessIds.ShouldBe([5, 9]);
+        members.Contains(9).ShouldBeTrue();
+        members.Contains(6).ShouldBeFalse();
+        members.Reason.ShouldNotBeNull().ShouldContain("2 processes");
+        members.ToString().ShouldContain("(5, 9)");
+    }
+
+    [Fact]
+    public void AFoundJobWithNoProcessesSaysSo()
+    {
+        var members = DetachedPlanning.WindowsGroupMembers(new DetachedGroupFacts { Opened = true, Queried = true });
+        members.Found.ShouldBeTrue();
+        members.Reason.ShouldNotBeNull().ShouldContain("empty");
+    }
+
+    [Fact]
+    public void TheUnixPlaceholderIsNotFoundAndSaysItIsNotReadYet()
+    {
+        var members = DetachedPlanning.UnixGroupNotRead();
+        members.Found.ShouldBeFalse();
+        members.Reason.ShouldNotBeNull().ShouldContain("not read");
+        members.ToString().ShouldContain("group not found");
+    }
 }

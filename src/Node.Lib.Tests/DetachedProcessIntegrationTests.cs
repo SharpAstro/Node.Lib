@@ -178,6 +178,120 @@ public sealed class DetachedProcessIntegrationTests
         }
     }
 
+    /// <summary>Runs the test child and returns its exit code and the lines it wrote, under a deadline.</summary>
+    private static async Task<(int ExitCode, int[] Ids)> RunReadGroup(string group)
+    {
+        var start = RealChild.Child("read-group", group);
+        start.RedirectStandardOutput = true;
+        start.UseShellExecute = false;
+        using var reader = Process.Start(start)!;
+        try
+        {
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            limit.CancelAfter(Deadline);
+            var text = await reader.StandardOutput.ReadToEndAsync(limit.Token);
+            await reader.WaitForExitAsync(limit.Token);
+            var ids = text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(int.Parse).ToArray();
+            return (reader.ExitCode, ids);
+        }
+        finally
+        {
+            RealChild.KillQuietly(reader);
+        }
+    }
+
+    [Fact]
+    [SupportedOSPlatform("windows")]
+    public async Task AGroupReadFromASecondProcessHoldsTheChildAndTheGrandchild()
+    {
+        RealChild.NeedWindows();
+        var file = TempFile();
+        var group = $"node-lib-test-{Guid.NewGuid():N}";
+        Process? grandchild = null;
+        using var detached = Start(new DetachedOptions { GroupName = group, OutputPath = file }, "spawn", Seconds);
+        var child = detached.Process.ShouldNotBeNull();
+        try
+        {
+            NeedApplied(detached, DetachedHold.Group);
+            NeedApplied(detached, DetachedHold.Output);
+
+            var (childId, grandchildId) = await ReadPids(file);
+            grandchild = Process.GetProcessById(grandchildId);
+            _ = grandchild.SafeHandle;
+
+            var (exit, ids) = await RunReadGroup(group);
+            exit.ShouldBe(0, "read-group reports the group found");
+            ids.ShouldContain(childId);
+            ids.ShouldContain(grandchildId);
+
+            var here = DetachedProcess.ReadGroup(group);
+            here.Found.ShouldBeTrue(here.ToString());
+            here.Contains(childId).ShouldBeTrue();
+            here.Contains(grandchildId).ShouldBeTrue();
+            here.Contains(Environment.ProcessId).ShouldBeFalse();
+        }
+        finally
+        {
+            DetachedProcess.TryEndGroup(group);
+            RealChild.KillQuietly(child);
+            if (grandchild is not null)
+            {
+                RealChild.KillQuietly(grandchild);
+                grandchild.Dispose();
+            }
+            File.Delete(file);
+        }
+    }
+
+    [Fact]
+    [SupportedOSPlatform("windows")]
+    public async Task ALeafWhoseParentExitedIsStillAMemberOfTheGroup()
+    {
+        RealChild.NeedWindows();
+        var file = TempFile();
+        var group = $"node-lib-test-{Guid.NewGuid():N}";
+        Process? leaf = null;
+        using var detached = Start(new DetachedOptions { GroupName = group, OutputPath = file }, "orphan", Seconds);
+        var child = detached.Process.ShouldNotBeNull();
+        try
+        {
+            NeedApplied(detached, DetachedHold.Group);
+            NeedApplied(detached, DetachedHold.Output);
+
+            var (childId, leafId) = await ReadPids(file);
+            leaf = Process.GetProcessById(leafId);
+            _ = leaf.SafeHandle;
+            leaf.HasExited.ShouldBeFalse();
+
+            var members = DetachedProcess.ReadGroup(group);
+            members.Found.ShouldBeTrue(members.ToString());
+            members.Contains(childId).ShouldBeTrue();
+            members.Contains(leafId).ShouldBeTrue("the leaf's parent exited, and it still counts");
+        }
+        finally
+        {
+            DetachedProcess.TryEndGroup(group);
+            RealChild.KillQuietly(child);
+            if (leaf is not null)
+            {
+                RealChild.KillQuietly(leaf);
+                leaf.Dispose();
+            }
+            File.Delete(file);
+        }
+    }
+
+    [Fact]
+    [SupportedOSPlatform("windows")]
+    public void AGroupThatDoesNotExistIsNotFoundAndSaysWhy()
+    {
+        RealChild.NeedWindows();
+        var members = DetachedProcess.ReadGroup($"node-lib-test-{Guid.NewGuid():N}");
+        members.Found.ShouldBeFalse();
+        members.ProcessIds.ShouldBeEmpty();
+        members.Reason.ShouldNotBeNullOrWhiteSpace();
+    }
+
     [Fact]
     [SupportedOSPlatform("windows")]
     public void EndingAGroupThatDoesNotExistIsFalse()
