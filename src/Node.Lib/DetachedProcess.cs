@@ -82,6 +82,25 @@ public sealed partial class DetachedProcess : IDisposable
         return OperatingSystem.IsWindows() ? TryEndGroupOnWindows(name) : TryEndGroupOnUnix(name, processId);
     }
 
+    /// <summary>
+    /// Reads the member process ids of the group <paramref name="name"/> (a <see cref="DetachedOptions.GroupName"/>) from any
+    /// process, so a consumer can tell a process belongs to a detached tree without walking its parent chain. It never throws
+    /// for a missing or unreadable group: <see cref="DetachedGroupMembers.Found"/> is false and
+    /// <see cref="DetachedGroupMembers.Reason"/> says why.
+    /// Windows: opens the job object by its name and reads its process id list, so a process whose parent has exited still
+    /// counts. The name lives only as long as a handle to the job does (the one copied into the direct child), so once that
+    /// child exits the group is not found though a grandchild may still run, exactly as with <see cref="TryEndGroup"/>. The
+    /// list is what Windows returns for the job, which lists the processes assigned to it; a process in a job nested under it
+    /// (a <see cref="ContainedProcess"/> started by the tree) is, by Windows' nesting rules, also a member of this one and is
+    /// expected to be listed, but that case is not exercised by this library's tests. <paramref name="processId"/> is ignored on Windows.
+    /// Unix: not read yet; the answer is not found, with a reason saying so.
+    /// </summary>
+    public static DetachedGroupMembers ReadGroup(string name, int? processId = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        return OperatingSystem.IsWindows() ? ReadGroupOnWindows(name) : ReadGroupOnUnix(name, processId);
+    }
+
     /// <summary>The process's exit code, once it has exited.</summary>
     public bool TryGetExitCode([NotNullWhen(true)] out int? exitCode)
     {

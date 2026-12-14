@@ -159,3 +159,29 @@ public sealed record DetachedReport
 
     public override string ToString() => Describe();
 }
+
+/// <summary>
+/// The member process ids of a named group, as <see cref="DetachedProcess.ReadGroup"/> read them. Every member is init-only, so
+/// a later one is an addition, not a binary break.
+/// </summary>
+public sealed record DetachedGroupMembers
+{
+    /// <summary>True when the group was found and its members read; false when there is no such group or it could not be read (see <see cref="Reason"/>).</summary>
+    public bool Found { get; init; }
+
+    /// <summary>The member process ids, sorted and distinct; empty when the group was not found.</summary>
+    public ImmutableArray<int> ProcessIds { get; init; } = [];
+
+    /// <summary>What was read, or why nothing could be.</summary>
+    public string? Reason { get; init; }
+
+    /// <summary>True when <paramref name="processId"/> is one of the members.</summary>
+    public bool Contains(int processId) => ProcessIds.BinarySearch(processId) >= 0;
+
+    /// <summary>A line an app can show, such as "group found: 3 processes (12, 40, 77)".</summary>
+    public override string ToString()
+    {
+        var state = Found ? $"group found: {ProcessIds.Length} process{(ProcessIds.Length == 1 ? "" : "es")} ({string.Join(", ", ProcessIds)})" : "group not found";
+        return Reason is null ? state : $"{state}; {Reason}";
+    }
+}

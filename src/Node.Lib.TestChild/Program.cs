@@ -14,6 +14,10 @@ using Node.Lib.Processes;
 //   spawn <seconds>   starts a plain child in sleep mode (it inherits this process's job and priority), writes its own pid and the
 //                     child's on two lines, flushes, then sleeps <seconds> too
 //   both <out> <err>  writes <out> on one line to stdout and <err> on one line to stderr, exits
+//   launch <seconds>  starts a plain child in sleep mode, writes its pid, exits at once
+//   orphan <seconds>  starts a middle in launch mode with stdout redirected, reads its one line (never to the end: the leaf holds the pipe),
+//                     waits for the middle's exit under a deadline, writes its own pid and the leaf's on two lines, flushes, sleeps <seconds>
+//   read-group <name> [pid]  writes each member pid of DetachedProcess.ReadGroup on its own line; exits 0 when found, 1 when not
 //   end-group <name> [pid]  calls DetachedProcess.TryEndGroup(name, pid); exits 0 when it ended a group, 1 when it did not
 //   own-process      writes what OwnProcess.JobObject() and OwnProcess.Cgroup() answer: "job:none" or "job:<limits read>:<kills on close>", then
 //                     "cgroup:yes" or "cgroup:no"; exits 0
@@ -33,6 +37,10 @@ return args switch
     ["both", var output, var error] => Both(output, error),
     ["own-process"] => OwnProcessReport(),
     ["loopback", var bytes] => Loopback(int.Parse(bytes)),
+    ["launch", var seconds] => Launch(int.Parse(seconds)),
+    ["orphan", var seconds] => Orphan(int.Parse(seconds)),
+    ["read-group", var name] => ReadGroup(name, null),
+    ["read-group", var name, var pid] => ReadGroup(name, int.Parse(pid)),
     ["end-group", var name] => EndGroup(name, null),
     ["end-group", var name, var pid] => EndGroup(name, int.Parse(pid)),
     _ => Usage(),
@@ -122,6 +130,47 @@ static int OwnProcessReport()
     return 0;
 }
 
+static int Launch(int seconds)
+{
+    var start = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, CreateNoWindow = true };
+    start.ArgumentList.Add("sleep");
+    start.ArgumentList.Add(seconds.ToString());
+    using var leaf = Process.Start(start)!;
+    Console.Out.WriteLine(leaf.Id);
+    Console.Out.Flush();
+    return 0;
+}
+
+static int Orphan(int seconds)
+{
+    var start = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
+    start.ArgumentList.Add("launch");
+    start.ArgumentList.Add(seconds.ToString());
+    using var middle = Process.Start(start)!;
+    // One line only: the leaf inherits the pipe's write end, so reading to the end would wait for the leaf.
+    var line = middle.StandardOutput.ReadLine();
+    if (!middle.WaitForExit(TimeSpan.FromSeconds(20)) || !int.TryParse(line, out var leaf))
+    {
+        return 3;
+    }
+    Console.Out.WriteLine(Environment.ProcessId);
+    Console.Out.WriteLine(leaf);
+    Console.Out.Flush();
+    Thread.Sleep(TimeSpan.FromSeconds(seconds));
+    return 0;
+}
+
+static int ReadGroup(string name, int? pid)
+{
+    var members = DetachedProcess.ReadGroup(name, pid);
+    foreach (var id in members.ProcessIds)
+    {
+        Console.Out.WriteLine(id);
+    }
+    Console.Out.Flush();
+    return members.Found ? 0 : 1;
+}
+
 static int EndGroup(string name, int? pid) => DetachedProcess.TryEndGroup(name, pid) ? 0 : 1;
 
 static int Loopback(int count)
@@ -183,6 +232,6 @@ static int Cat()
 
 static int Usage()
 {
-    Console.Error.WriteLine("usage: sleep <seconds> | alloc <MB> | parent <seconds> | hold <seconds> | cwd | env <NAME> | echo <args...> | cat | spawn <seconds> | both <out> <err> | loopback <bytes> | end-group <name> [pid]");
+    Console.Error.WriteLine("usage: sleep <seconds> | alloc <MB> | parent <seconds> | hold <seconds> | cwd | env <NAME> | echo <args...> | cat | spawn <seconds> | both <out> <err> | loopback <bytes> | launch <seconds> | orphan <seconds> | read-group <name> [pid] | end-group <name> [pid]");
     return 2;
 }

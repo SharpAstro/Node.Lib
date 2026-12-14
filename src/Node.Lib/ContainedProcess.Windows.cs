@@ -851,6 +851,9 @@ internal sealed partial class WindowsJob : IDisposable
     private const uint CpuRateHardCap = 4;
     private const uint BelowNormal = 0x00004000;
     private const uint JobObjectTerminate = 0x0008;
+    private const uint JobObjectQuery = 0x0004;
+    private const int BasicProcessIdListInformation = 3;
+    private const int ErrorMoreData = 234;
 
     private nint _handle;
     private ExtendedLimits _limits;
@@ -952,6 +955,53 @@ internal sealed partial class WindowsJob : IDisposable
         try
         {
             return TerminateJobObject(handle, 1);
+        }
+        finally
+        {
+            WindowsContainmentOs.CloseHandle(handle);
+        }
+    }
+
+    /// <summary>
+    /// Reads the process ids of the job that <paramref name="name"/> names, from any process. The buffer grows on ERROR_MORE_DATA,
+    /// a few times at most (the list can grow between two calls).
+    /// </summary>
+    public static unsafe DetachedGroupFacts ReadMembers(string name)
+    {
+        var handle = OpenJobObject(JobObjectQuery, false, name);
+        if (handle == 0)
+        {
+            return new DetachedGroupFacts { OpenError = new Win32Exception(Marshal.GetLastPInvokeError()).Message };
+        }
+        try
+        {
+            var buffer = new byte[DetachedPlanning.ProcessIdListOffset + nint.Size * 64];
+            string? error = null;
+            for (var attempt = 0; attempt < 4; attempt++)
+            {
+                bool ok;
+                int code = 0;
+                fixed (byte* pointer = buffer)
+                {
+                    ok = QueryInformationJobObject(handle, BasicProcessIdListInformation, pointer, buffer.Length, out _);
+                    if (!ok)
+                    {
+                        code = Marshal.GetLastPInvokeError();
+                    }
+                }
+                if (ok)
+                {
+                    return new DetachedGroupFacts { Opened = true, Queried = true, ProcessIds = DetachedPlanning.DecodeProcessIds(buffer, nint.Size) };
+                }
+                error = new Win32Exception(code).Message;
+                if (code != ErrorMoreData)
+                {
+                    break;
+                }
+                var assigned = DetachedPlanning.AssignedProcessCount(buffer);
+                buffer = new byte[DetachedPlanning.ProcessIdListOffset + nint.Size * (assigned + 16)];
+            }
+            return new DetachedGroupFacts { Opened = true, QueryError = error };
         }
         finally
         {
@@ -1065,6 +1115,10 @@ internal sealed partial class WindowsJob : IDisposable
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool QueryInformationJobObject(nint job, int informationClass, out ExtendedLimits information, int size, out int returned);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static unsafe partial bool QueryInformationJobObject(nint job, int informationClass, byte* information, int size, out int returned);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

@@ -32,6 +32,16 @@ internal sealed record DetachedFacts
     public string? OutputError { get; init; }
 }
 
+/// <summary>What a Windows group read met: the job opened by name, its list queried, the ids it gave. A step not reached stays false with the error of the step that stopped it.</summary>
+internal sealed record DetachedGroupFacts
+{
+    public bool Opened { get; init; }
+    public string? OpenError { get; init; }
+    public bool Queried { get; init; }
+    public string? QueryError { get; init; }
+    public ImmutableArray<int> ProcessIds { get; init; } = [];
+}
+
 /// <summary>
 /// The decisions of a detached start: which creation flags, which class to apply, what the report says. Pure and without a
 /// platform attribute, so every fallback and its reason is tested on every OS, though only Windows starts a process by them.
@@ -169,6 +179,70 @@ internal static class DetachedPlanning
         }
         return DetachedOutcome.Applied(DetachedHold.Group, $"job \"{name}\" takes the whole tree, kept by a handle in the child");
     }
+
+    // ---- Reading a group's members ----
+
+    /// <summary>The offset of the id list in a JOBOBJECT_BASIC_PROCESS_ID_LIST: two DWORD counts, then ULONG_PTR ids (4 + 4 = 8 aligns for both pointer sizes).</summary>
+    internal const int ProcessIdListOffset = 8;
+
+    /// <summary>NumberOfAssignedProcesses, the first DWORD: how many processes the job holds, which may be more than the buffer listed. 0 for a buffer too short to hold it.</summary>
+    internal static int AssignedProcessCount(ReadOnlySpan<byte> buffer) =>
+        buffer.Length < 4 ? 0 : (int)Math.Min(System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(buffer), int.MaxValue);
+
+    /// <summary>
+    /// The ids in a JOBOBJECT_BASIC_PROCESS_ID_LIST buffer (NumberOfAssignedProcesses, NumberOfProcessIdsInList, then
+    /// ULONG_PTR ids from offset 8), sorted and distinct, for the given pointer size (4 or 8). A buffer shorter than its
+    /// own count says, or than the header, yields only the ids it really holds.
+    /// </summary>
+    internal static ImmutableArray<int> DecodeProcessIds(ReadOnlySpan<byte> buffer, int pointerSize)
+    {
+        if (pointerSize is not (4 or 8))
+        {
+            throw new ArgumentOutOfRangeException(nameof(pointerSize), pointerSize, "A pointer is 4 or 8 bytes.");
+        }
+        if (buffer.Length < ProcessIdListOffset)
+        {
+            return [];
+        }
+
+        var listed = (long)System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(buffer[4..]);
+        var room = (buffer.Length - ProcessIdListOffset) / pointerSize;
+        var count = (int)Math.Min(listed, room);
+        var ids = new SortedSet<int>();
+        for (var i = 0; i < count; i++)
+        {
+            var at = buffer[(ProcessIdListOffset + i * pointerSize)..];
+            var id = pointerSize == 8 ? System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(at) : System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(at);
+            if (id <= int.MaxValue)
+            {
+                ids.Add((int)id);
+            }
+        }
+        return [.. ids];
+    }
+
+    /// <summary>What a Windows group read answers, from what the read met.</summary>
+    internal static DetachedGroupMembers WindowsGroupMembers(DetachedGroupFacts facts)
+    {
+        if (!facts.Opened)
+        {
+            return new DetachedGroupMembers { Found = false, Reason = $"the job object could not be opened by that name ({facts.OpenError ?? "it does not exist, or its last handle is closed"})" };
+        }
+        if (!facts.Queried)
+        {
+            return new DetachedGroupMembers { Found = false, Reason = $"the job object was opened but its process list could not be read ({facts.QueryError ?? "the query was refused"})" };
+        }
+        return new DetachedGroupMembers
+        {
+            Found = true,
+            ProcessIds = facts.ProcessIds,
+            Reason = facts.ProcessIds.IsEmpty ? "the job object's process list is empty" : $"read the job object's process list ({facts.ProcessIds.Length} process{(facts.ProcessIds.Length == 1 ? "" : "es")})",
+        };
+    }
+
+    /// <summary>The Unix answer until it is read: not found, saying so.</summary>
+    internal static DetachedGroupMembers UnixGroupNotRead() =>
+        new() { Found = false, Reason = "a group's members are not read on this OS yet" };
 }
 
 /// <summary>What a Linux or macOS machine has for a detached start, found once per process through <see cref="IUnixTools"/>.</summary>
