@@ -899,6 +899,22 @@ public sealed class ContainedProcessTests
     }
 
     [Fact]
+    public void AFailureThatIsNotAnUnknownOptionIsAskedAgainBeforeTheFlagIsGivenUp()
+    {
+        const string Line = "systemd-run --user --scope --quiet --expand-environment=no true";
+
+        var timedOut = new FakeTools();
+        timedOut.Results[Line] = new ToolResult(true, -1, "");
+        UnixProbe.ScopeTakesNoExpand(timedOut).ShouldBeFalse("a launch without the flag always works");
+        timedOut.Ran.Count(r => r == Line).ShouldBe(2, "a failure that is not 'unknown option' is asked once more");
+
+        var unknown = new FakeTools();
+        unknown.Results[Line] = new ToolResult(true, 1, "systemd-run: unrecognized option '--expand-environment=no'");
+        UnixProbe.ScopeTakesNoExpand(unknown).ShouldBeFalse();
+        unknown.Ran.Count(r => r == Line).ShouldBe(1, "an unknown option is an answer, not a failure to retry");
+    }
+
+    [Fact]
     public void ASetprivWithoutPdeathsigInItsHelpIsNotUsed()
     {
         var old = new FakeTools { Results = { ["setpriv --help"] = new ToolResult(true, 0, "Usage: setpriv --reuid") } };
