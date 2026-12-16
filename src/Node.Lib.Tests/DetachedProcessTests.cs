@@ -69,4 +69,32 @@ public sealed class DetachedProcessTests
         DetachedProcess.CommandLine(@"C:\a b\x.exe", ["plain", "with space", "q\"uote", @"trail\", ""])
             .ShouldBe(@"""C:\a b\x.exe"" plain ""with space"" ""q\""uote"" trail\ """"");
     }
+
+    [Theory]
+    // A quoted argument: backslashes are literal unless a quote follows them, so a trailing one is doubled before the closing quote.
+    [InlineData(@"C:\a dir\", @"""C:\a dir\\""")]
+    [InlineData(@"C:\no-space\", @"C:\no-space\")]
+    // Backslashes before an escaped quote are doubled, then the quote escaped.
+    [InlineData(@"a\""b c", @"""a\\\""b c""")]
+    public void AnArgumentIsQuotedAsTheCRuntimeSplitsItBack(string argument, string quoted)
+        => DetachedProcess.CommandLine("x", [argument]).ShouldBe("x " + quoted);
+
+    [Fact]
+    public void TheEnvironmentBlockIsThisProcesssChangedSortedAndDoublyTerminated()
+    {
+        Environment.GetEnvironmentVariable("PATH").ShouldNotBeNull("the test reads a variable every process has");
+
+        var block = DetachedProcess.EnvironmentBlock(new Dictionary<string, string?>
+        {
+            ["NODE_LIB_TEST_ADDED"] = "yes",
+            ["PATH"] = null,
+        });
+
+        block.ShouldEndWith("\0\0");
+        var entries = block[..^2].Split('\0');
+        entries.ShouldContain("NODE_LIB_TEST_ADDED=yes");
+        entries.ShouldNotContain(entry => entry.StartsWith("PATH=", StringComparison.OrdinalIgnoreCase), "a null value removes the variable");
+        var names = entries.Select(static entry => entry[..entry.IndexOf('=', 1)]).ToArray();
+        names.ShouldBe(names.OrderBy(static name => name, StringComparer.OrdinalIgnoreCase).ToArray(), "sorted, as Windows expects");
+    }
 }
