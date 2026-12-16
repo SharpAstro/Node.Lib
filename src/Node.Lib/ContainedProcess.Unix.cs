@@ -113,10 +113,28 @@ internal static class UnixProbe
 
     /// <summary>
     /// Whether systemd-run knows <see cref="NoExpand"/> (systemd 254 and newer). One that does not never expands for a scope, so it is
-    /// right without it. Asked only where <see cref="ScopeProbe"/> works.
+    /// right without it. Asked only where <see cref="ScopeProbe"/> works. Only an "unrecognized/unknown option" answer means it does
+    /// not know the flag; any other failure (a timeout on a loaded host gives exit code -1, a passing bus error) is asked once more,
+    /// and one that persists is taken as "no" (a launch without the flag always works) rather than as a flag to pass blind.
     /// </summary>
     internal static bool ScopeTakesNoExpand(IUnixTools tools)
-        => tools.Run("systemd-run", "--user", "--scope", "--quiet", NoExpand, "true") is { Started: true, ExitCode: 0 };
+    {
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var result = tools.Run("systemd-run", "--user", "--scope", "--quiet", NoExpand, "true");
+            if (result is { Started: true, ExitCode: 0 })
+            {
+                return true;
+            }
+            if (result.Started
+                && (result.Output.Contains("unrecognized option", StringComparison.OrdinalIgnoreCase)
+                    || result.Output.Contains("unknown option", StringComparison.OrdinalIgnoreCase)))
+            {
+                return false;
+            }
+        }
+        return false;
+    }
 
     /// <summary>An old setpriv has no --pdeathsig; its help is where that shows.</summary>
     internal static bool SetprivKnowsPdeathsig(ToolResult help) => help.Started && help.Output.Contains("--pdeathsig", StringComparison.Ordinal);
