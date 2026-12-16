@@ -1,4 +1,5 @@
 using Node.Lib.Processes;
+using System.Collections;
 using System.Diagnostics;
 using Shouldly;
 using Xunit;
@@ -61,11 +62,6 @@ public sealed class DetachedProcessTests
     [Fact]
     public void ACommandLineQuotesWhatTheCRuntimeWouldSplit()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         DetachedProcess.CommandLine(@"C:\a b\x.exe", ["plain", "with space", "q\"uote", @"trail\", ""])
             .ShouldBe(@"""C:\a b\x.exe"" plain ""with space"" ""q\""uote"" trail\ """"");
     }
@@ -84,6 +80,16 @@ public sealed class DetachedProcessTests
     {
         Environment.GetEnvironmentVariable("PATH").ShouldNotBeNull("the test reads a variable every process has");
 
+        // One inherited variable other than PATH (which the test removes), to show the block starts from this process's environment.
+        var inherited = Environment.GetEnvironmentVariables()
+            .Cast<DictionaryEntry>()
+            .Select(static entry => (Name: entry.Key as string, Value: entry.Value as string))
+            .FirstOrDefault(static v => v.Name is { Length: > 0 } name
+                && name[0] != '='
+                && !name.Equals("PATH", StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrEmpty(v.Value));
+        inherited.Name.ShouldNotBeNull("the test reads a variable of this process other than PATH");
+
         var block = DetachedProcess.EnvironmentBlock(new Dictionary<string, string?>
         {
             ["NODE_LIB_TEST_ADDED"] = "yes",
@@ -93,6 +99,7 @@ public sealed class DetachedProcessTests
         block.ShouldEndWith("\0\0");
         var entries = block[..^2].Split('\0');
         entries.ShouldContain("NODE_LIB_TEST_ADDED=yes");
+        entries.ShouldContain($"{inherited.Name}={inherited.Value}", "the rest of this process's environment is carried into the block");
         entries.ShouldNotContain(entry => entry.StartsWith("PATH=", StringComparison.OrdinalIgnoreCase), "a null value removes the variable");
         var names = entries.Select(static entry => entry[..entry.IndexOf('=', 1)]).ToArray();
         names.ShouldBe(names.OrderBy(static name => name, StringComparer.OrdinalIgnoreCase).ToArray(), "sorted, as Windows expects");
