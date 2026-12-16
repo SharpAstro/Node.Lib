@@ -148,7 +148,7 @@ public sealed class ContainedProcessTests
 
     private static ContainmentCapabilities Linux(bool systemd = true, bool setpriv = true, bool nice = true, bool ionice = true) => new()
     {
-        Os = ContainmentOsKind.Linux, SystemdRun = systemd, Setpriv = setpriv, Nice = nice, Ionice = ionice, ProcessorCount = 8,
+        Os = ContainmentOsKind.Linux, SystemdRun = systemd, ScopeNoExpand = systemd, Setpriv = setpriv, Nice = nice, Ionice = ionice, ProcessorCount = 8,
     };
 
     private static ContainmentCapabilities Mac(bool taskpolicy = true) => new() { Os = ContainmentOsKind.MacOS, Taskpolicy = taskpolicy };
@@ -300,7 +300,7 @@ public sealed class ContainedProcessTests
         var plan = Plan(new ProcessLimits { CpuCapPercent = 50, CpuWeight = 200, MemoryMaxBytes = 2048, Background = true }, Linux());
 
         plan.Wrapper.ShouldBe([
-            "systemd-run", "--user", "--scope", "--quiet",
+            "systemd-run", "--user", "--scope", "--quiet", "--expand-environment=no",
             "-p", "CPUQuota=400%", // 50% of 8 processors
             "-p", "CPUWeight=200",
             "-p", "MemoryMax=2048",
@@ -876,6 +876,28 @@ public sealed class ContainedProcessTests
         missing.Ran.ShouldNotContain(r => r.StartsWith("systemd-run"), "a tool that is not on PATH is not run");
     }
 
+    /// <summary>
+    /// systemd 258 expands a '$' in a scope's arguments unless told not to, which turned a child's "$$" into "$" (tianwen's nightly
+    /// tests, on Ubuntu 26.04). One before 254 does not know the flag, and never expands for a scope.
+    /// </summary>
+    [Fact]
+    public void AScopeIsToldToLeaveTheChildsArgumentsAloneWhereSystemdRunKnowsHow()
+    {
+        var limits = new ProcessLimits { MemoryMaxBytes = 1L << 20 };
+        var caps = UnixProbe.Detect(new FakeTools(), ContainmentOsKind.Linux, 1);
+        caps.ScopeNoExpand.ShouldBeTrue();
+        var wrapper = Plan(limits, caps).Wrapper;
+        wrapper.ShouldContain("--expand-environment=no");
+        wrapper.IndexOf("--expand-environment=no").ShouldBeLessThan(wrapper.IndexOf("--"), "it is systemd-run's own, not the child's");
+
+        var old = new FakeTools();
+        old.Results["systemd-run --user --scope --quiet --expand-environment=no true"] = new ToolResult(true, 1, "unrecognized option '--expand-environment=no'");
+        var oldCaps = UnixProbe.Detect(old, ContainmentOsKind.Linux, 1);
+        oldCaps.SystemdRun.ShouldBeTrue("the scope itself works");
+        oldCaps.ScopeNoExpand.ShouldBeFalse();
+        Plan(limits, oldCaps).Wrapper.ShouldNotContain("--expand-environment=no");
+    }
+
     [Fact]
     public void ASetprivWithoutPdeathsigInItsHelpIsNotUsed()
     {
@@ -908,7 +930,7 @@ public sealed class ContainedProcessTests
 
         wrapped.FileName.ShouldBe("systemd-run");
         wrapped.ArgumentList.ShouldBe([
-            "--user", "--scope", "--quiet", "-p", "MemoryMax=1048576", "-p", "MemorySwapMax=0", "--", "setpriv", "--pdeathsig", "KILL", "nice", "-n", "10", "ionice", "-c3", "/bin/work", "a b",
+            "--user", "--scope", "--quiet", "--expand-environment=no", "-p", "MemoryMax=1048576", "-p", "MemorySwapMax=0", "--", "setpriv", "--pdeathsig", "KILL", "nice", "-n", "10", "ionice", "-c3", "/bin/work", "a b",
         ]);
         wrapped.WorkingDirectory.ShouldBe("/tmp");
         wrapped.RedirectStandardOutput.ShouldBeTrue();
@@ -973,7 +995,7 @@ public sealed class ContainedProcessTests
         os.Probe();
         os.Probe();
 
-        tools.Ran.Count.ShouldBe(2); // systemd-run and setpriv, once each
+        tools.Ran.Count.ShouldBe(3); // systemd-run for a scope and for its flag, and setpriv, once each
     }
 
     [Fact]
