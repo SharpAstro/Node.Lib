@@ -79,11 +79,11 @@ public sealed class ContainedProcessIntegrationTests
     }
 
     /// <summary>Starts a child that writes and exits, writes <paramref name="input"/> to its stdin first, and returns its stdout lines.</summary>
-    private static async Task<string[]> OutputOf(ProcessStartInfo start, string? input = null)
+    private static async Task<string[]> OutputOf(ProcessStartInfo start, string? input = null, ProcessLimits? limits = null)
     {
         start.RedirectStandardOutput = true;
         start.RedirectStandardInput = input is not null;
-        using var contained = ContainedProcess.Start(start, new ProcessLimits());
+        using var contained = ContainedProcess.Start(start, limits ?? new ProcessLimits());
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
@@ -433,6 +433,15 @@ public sealed class ContainedProcessIntegrationTests
         {
             KillQuietly(contained.Process);
         }
+    }
+
+    [Fact]
+    public async Task OnLinuxAChildInAScopeGetsItsArgumentsAsTheyWereGiven()
+    {
+        NeedLinuxTool(c => c.SystemdRun, "systemd-run --user --scope (a user manager with a reachable bus)");
+        // What systemd-run 258 and newer rewrites unless it is told not to.
+        string[] given = ["$$", "$HOME", "${HOME}", "/data/$target/${HOME}/$$.fits", "a b"];
+        (await OutputOf(Child(["echo", .. given]), limits: new ProcessLimits { MemoryMaxBytes = 128L << 20 })).ShouldBe(given);
     }
 
     [Fact]
