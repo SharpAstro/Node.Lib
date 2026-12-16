@@ -912,6 +912,11 @@ public sealed class ContainedProcessTests
         unknown.Results[Line] = new ToolResult(true, 1, "systemd-run: unrecognized option '--expand-environment=no'");
         UnixProbe.ScopeTakesNoExpand(unknown).ShouldBeFalse();
         unknown.Ran.Count(r => r == Line).ShouldBe(1, "an unknown option is an answer, not a failure to retry");
+
+        var recovers = new FakeTools();
+        recovers.Queued[Line] = new Queue<ToolResult>([new ToolResult(true, -1, ""), new ToolResult(true, 0, "")]);
+        UnixProbe.ScopeTakesNoExpand(recovers).ShouldBeTrue("a first failure then a success on the second ask is a yes");
+        recovers.Ran.Count(r => r == Line).ShouldBe(2);
     }
 
     [Fact]

@@ -115,7 +115,9 @@ internal static class UnixProbe
     /// Whether systemd-run knows <see cref="NoExpand"/> (systemd 254 and newer). One that does not never expands for a scope, so it is
     /// right without it. Asked only where <see cref="ScopeProbe"/> works. Only an "unrecognized/unknown option" answer means it does
     /// not know the flag; any other failure (a timeout on a loaded host gives exit code -1, a passing bus error) is asked once more,
-    /// and one that persists is taken as "no" (a launch without the flag always works) rather than as a flag to pass blind.
+    /// and one that persists is taken as "no" (a launch without the flag always works) rather than as a flag to pass blind: an older
+    /// systemd-run's error text may be localised (glibc translates "unrecognized option"), so passing it blind could break the launch.
+    /// The one gap is deliberate: a probe that fails twice for another reason leaves the flag out, and nothing reports it.
     /// </summary>
     internal static bool ScopeTakesNoExpand(IUnixTools tools)
     {

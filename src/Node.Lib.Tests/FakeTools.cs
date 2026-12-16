@@ -13,6 +13,8 @@ internal sealed class FakeTools : IUnixTools
         ["systemd-run --user --scope --quiet --expand-environment=no true"] = new(true, 0, ""),
         ["setpriv --help"] = new(true, 0, "Usage: setpriv [options]\n --pdeathsig <keep|clear|<signame>>"),
     };
+    /// <summary>Answers for a line, given in order, one per ask, before <see cref="Results"/> answers it: for a tool that answers differently the second time.</summary>
+    public Dictionary<string, Queue<ToolResult>> Queued { get; init; } = [];
     public Dictionary<string, string> Texts { get; init; } = [];
     public Dictionary<string, string[]> Directories { get; init; } = [];
     public List<string> Ran { get; } = [];
@@ -27,6 +29,10 @@ internal sealed class FakeTools : IUnixTools
     {
         var line = string.Join(' ', [tool, .. arguments]);
         Ran.Add(line);
+        if (Queued.TryGetValue(line, out var queue) && queue.Count > 0)
+        {
+            return queue.Dequeue();
+        }
         return Results.TryGetValue(line, out var result) ? result : new ToolResult(false, -1, "not found");
     }
 }
