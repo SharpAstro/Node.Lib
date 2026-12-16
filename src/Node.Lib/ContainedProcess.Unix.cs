@@ -44,12 +44,14 @@ internal static class UnixProbe
             };
         }
 
+        // A transient scope needs a reachable user manager (a user bus); only running one shows it.
+        var scopeWorks = ScopeProbe(tools).Works;
         return new ContainmentCapabilities
         {
             Os = os,
             ProcessorCount = processorCount,
-            // A transient scope needs a reachable user manager (a user bus); only running one shows it.
-            SystemdRun = ScopeProbe(tools).Works,
+            SystemdRun = scopeWorks,
+            ScopeNoExpand = scopeWorks && ScopeTakesNoExpand(tools),
             Setpriv = tools.OnPath("setpriv") && SetprivKnowsPdeathsig(tools.Run("setpriv", "--help")),
             Nice = tools.OnPath("nice"),
             Ionice = tools.OnPath("ionice"),
@@ -102,6 +104,19 @@ internal static class UnixProbe
             ? $"systemd-run --user --scope failed (exit code {result.ExitCode}){(said.Length == 0 ? "" : ": " + said)}"
             : $"systemd-run could not be started: {said}");
     }
+
+    /// <summary>
+    /// What tells systemd-run to hand a command's arguments on as they are. Systemd 258 and newer otherwise expands
+    /// <c>${NAME}</c>, a <c>$NAME</c> that is a whole argument, and <c>$$</c> in them, for a scope as it always did for a service.
+    /// </summary>
+    internal const string NoExpand = "--expand-environment=no";
+
+    /// <summary>
+    /// Whether systemd-run knows <see cref="NoExpand"/> (systemd 254 and newer). One that does not never expands for a scope, so it is
+    /// right without it. Asked only where <see cref="ScopeProbe"/> works.
+    /// </summary>
+    internal static bool ScopeTakesNoExpand(IUnixTools tools)
+        => tools.Run("systemd-run", "--user", "--scope", "--quiet", NoExpand, "true") is { Started: true, ExitCode: 0 };
 
     /// <summary>An old setpriv has no --pdeathsig; its help is where that shows.</summary>
     internal static bool SetprivKnowsPdeathsig(ToolResult help) => help.Started && help.Output.Contains("--pdeathsig", StringComparison.Ordinal);

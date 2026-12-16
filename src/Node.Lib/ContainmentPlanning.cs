@@ -43,6 +43,9 @@ internal sealed record ContainmentCapabilities
     /// <summary>Linux: <c>systemd-run --user --scope</c> works (a user manager is running).</summary>
     public bool SystemdRun { get; init; }
 
+    /// <summary>Linux: systemd-run knows <see cref="UnixProbe.NoExpand"/>, which keeps the child's arguments as they were given.</summary>
+    public bool ScopeNoExpand { get; init; }
+
     /// <summary>Linux: <c>setpriv</c> is installed.</summary>
     public bool Setpriv { get; init; }
 
@@ -360,6 +363,11 @@ internal sealed class LinuxContainmentPlanner : IContainmentPlanner
         if (scope)
         {
             wrapper.AddRange(["systemd-run", "--user", "--scope", "--quiet"]);
+            if (caps.ScopeNoExpand)
+            {
+                // The child's arguments are its own: without this a '$' in one (a path, a script) is systemd-run's to expand.
+                wrapper.Add(UnixProbe.NoExpand);
+            }
             if (limits.CpuCapPercent is { } cap)
             {
                 // CPUQuota is a percent of one processor; the cap is a percent of the machine.
