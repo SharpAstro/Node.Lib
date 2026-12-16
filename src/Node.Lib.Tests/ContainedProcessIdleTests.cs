@@ -74,6 +74,13 @@ public sealed class ContainedProcessIdleTests
         {
             // At idle with no job of ours: Background's job would force below normal were the class not kept lower.
             running.PriorityClass = ProcessPriorityClass.Idle;
+            running.Refresh();
+            if (running.PriorityClass != ProcessPriorityClass.Idle)
+            {
+                // The child is in this test run's job too, and where that job limits the class (pilot runs its test jobs below
+                // normal) Windows drops the request without an error: there is no child at idle to keep there (#27).
+                Assert.Skip($"The job this test run is in holds its children at {running.PriorityClass}, so none can be at idle.");
+            }
             using var contained = ContainedProcess.Contain(running, new ProcessLimits { Background = true });
             running.Refresh();
             running.PriorityClass.ShouldBe(ProcessPriorityClass.Idle, "a lower class is never raised to below normal");
