@@ -81,8 +81,8 @@ public sealed class DetachedProcessTests
         Environment.GetEnvironmentVariable("PATH").ShouldNotBeNull("the test reads a variable every process has");
 
         // One inherited variable other than PATH (which the test removes), to show the block starts from this process's environment.
-        // The pick must be stable: skip NODE_LIB_TEST_* (other tests in this process set and clear those while xunit runs classes in
-        // parallel) and any name that collides with another ignoring case (the block's dictionary keeps the first spelling, the last value).
+        // The pick must be stable: skip any name containing _TEST_ (NODE_LIB_TEST_* and NODELIB_CONTAINED_TEST_*: other tests in this process set and
+        // clear those while xunit runs classes in parallel) and any name that collides with another ignoring case (the block's dictionary keeps the first spelling, the last value).
         var all = Environment.GetEnvironmentVariables()
             .Cast<DictionaryEntry>()
             .Select(static entry => (Name: entry.Key as string, Value: entry.Value as string))
@@ -90,7 +90,7 @@ public sealed class DetachedProcessTests
         var inherited = all.FirstOrDefault(v => v.Name is { Length: > 0 } name
                 && name[0] != '='
                 && !name.Equals("PATH", StringComparison.OrdinalIgnoreCase)
-                && !name.StartsWith("NODE_LIB_TEST_", StringComparison.OrdinalIgnoreCase)
+                && !name.Contains("_TEST_", StringComparison.OrdinalIgnoreCase)
                 && !string.IsNullOrEmpty(v.Value)
                 && all.Count(o => string.Equals(o.Name, name, StringComparison.OrdinalIgnoreCase)) == 1);
         inherited.Name.ShouldNotBeNull("the test reads a variable of this process other than PATH");
