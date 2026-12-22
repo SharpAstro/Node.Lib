@@ -806,6 +806,18 @@ public sealed class DetachedPlanningTests
     }
 
     [Fact]
+    public void AHybridHostReadsTheCpuStatBesideTheCgroupProcsItRead()
+    {
+        const string folder = "/sys/fs/cgroup/unified/user.slice/g.scope";
+        var tools = ScopeTools(procsPath: $"{folder}/cgroup.procs", procs: "7\n");
+        tools.Texts[$"{folder}/cpu.stat"] = "usage_usec 420000\n";
+        var members = DetachedUnixPlanner.ReadGroup(tools, ContainmentOsKind.Linux, "g", null);
+        members.ProcessIds.ShouldBe([7]);
+        members.CpuTime.ShouldBe(Used);
+        members.Reason.ShouldNotBeNull().ShouldNotContain("CPU time");
+    }
+
+    [Fact]
     public void AMissingCpuStatGivesNoCpuTimeAndSaysSo()
     {
         var members = DetachedUnixPlanner.ReadGroup(ScopeTools(procs: "7\n"), ContainmentOsKind.Linux, "g", null);

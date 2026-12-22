@@ -91,6 +91,18 @@ public sealed class DetachedProcessIntegrationTests
         }
     }
 
+    /// <summary>Waits under a deadline until the process shows some CPU time of its own.</summary>
+    private static async Task WaitForCpuTime(Process process)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        limit.CancelAfter(Deadline);
+        while (process.TotalProcessorTime == TimeSpan.Zero)
+        {
+            await Task.Delay(50, limit.Token);
+            process.Refresh();
+        }
+    }
+
     private static async Task WaitForExit(Process process)
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
@@ -261,6 +273,9 @@ public sealed class DetachedProcessIntegrationTests
             var (_, grandchildId) = await ReadPids(file);
             grandchild = Process.GetProcessById(grandchildId);
             _ = grandchild.SafeHandle;
+            // A new process can show no CPU time until its first timer tick. Reading before that, the live members' sum
+            // alone would pass the check after the kill.
+            await WaitForCpuTime(grandchild);
 
             var both = DetachedProcess.ReadGroup(group);
             var used = both.CpuTime.ShouldNotBeNull(both.ToString());
