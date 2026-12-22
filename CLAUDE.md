@@ -14,7 +14,7 @@ and nice) and `DetachedProcessIntegrationTests` ("Test detached processes", a pr
 child, and on Linux a scope, a group and an output file). `.github/workflows/integration.yml` (workflow_dispatch only, ubuntu and windows) runs all of them on demand.
 
 **Which to use.** `DetachedProcess` when the child must outlive its starter (a node, a build job): it takes `DetachedOptions` (a priority,
-Idle or BelowNormal, held on its whole tree; a group name another process ends with `DetachedProcess.TryEndGroup` or reads with `DetachedProcess.ReadGroup` (Windows: the job, only while the direct child holds its name; Linux: scope and process group; macOS: none); its output to a file),
+Idle or BelowNormal, held on its whole tree; a group name another process ends with `DetachedProcess.TryEndGroup` or reads with `DetachedProcess.ReadGroup` (Windows: the job, only while the direct child holds its name; Linux: scope and process group; macOS: none; `CpuTime`, ended processes included, is the job's accounting on Windows, gone with the name, and the scope's cgroup v2 `cpu.stat` on Linux, so not a `ContainedProcess` that moved to its own scope, and null on cgroup v1 or with only a process group; macOS has none); its output to a file),
 reports what held in a `DetachedReport` and hands out the `Process`. `ContainedProcess` when the child is held down and dies with its parent
 (CPU and memory caps). `OwnProcess` reads this process's own containment (`JobObject()`: in a Windows job, kills on close; `Cgroup()`: `/proc/self/cgroup` on Linux), so job object and cgroup code stays in Node.Lib (SharpAstro/.github#19). `ProcessIoAccounting` reads the I/O of a running process (Windows: an anonymous nested job, OtherTransferCount; elsewhere
 it says unavailable).

@@ -97,6 +97,10 @@ public sealed partial class DetachedProcess : IDisposable
     /// <paramref name="processId"/> is above 1, the members of that process's process group (the session setsid made), which a
     /// <see cref="ContainedProcess"/> under the tree keeps though it moves to a scope of its own. Found when either was read.
     /// macOS has no group, so it is never found.
+    /// <see cref="DetachedGroupMembers.CpuTime"/> is the CPU time of every process ever in the group, ended ones included.
+    /// Windows: the job's accounting, on the same handle, so it goes with the job's name when the direct child exits.
+    /// Linux: the scope's cpu.stat (usage_usec), so it is the scope's alone: a <see cref="ContainedProcess"/> under the tree
+    /// that moved to a scope of its own is not counted, and it is null on cgroup v1 or with only a process group. macOS has none.
     /// </summary>
     public static DetachedGroupMembers ReadGroup(string name, int? processId = null)
     {

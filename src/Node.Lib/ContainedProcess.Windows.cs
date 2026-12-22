@@ -963,8 +963,8 @@ internal sealed partial class WindowsJob : IDisposable
     }
 
     /// <summary>
-    /// Reads the process ids of the job that <paramref name="name"/> names, from any process. The buffer grows on ERROR_MORE_DATA,
-    /// a few times at most (the list can grow between two calls).
+    /// Reads the CPU time and the process ids of the job that <paramref name="name"/> names, from any process, on one handle.
+    /// The id buffer grows on ERROR_MORE_DATA, a few times at most (the list can grow between two calls).
     /// </summary>
     public static unsafe DetachedGroupFacts ReadMembers(string name)
     {
@@ -975,6 +975,18 @@ internal sealed partial class WindowsJob : IDisposable
         }
         try
         {
+            // The accounting counts every process that was ever in the job, ended ones included, in 100 ns units.
+            TimeSpan? cpuTime = null;
+            string? cpuTimeError = null;
+            if (QueryInformationJobObject(handle, BasicAndIoAccountingInformation, out BasicAndIoAccounting accounting, Marshal.SizeOf<BasicAndIoAccounting>(), out _))
+            {
+                cpuTime = TimeSpan.FromTicks(accounting.TotalUserTime + accounting.TotalKernelTime);
+            }
+            else
+            {
+                cpuTimeError = new Win32Exception(Marshal.GetLastPInvokeError()).Message;
+            }
+
             var buffer = new byte[DetachedPlanning.ProcessIdListOffset + nint.Size * 64];
             string? error = null;
             for (var attempt = 0; attempt < 4; attempt++)
@@ -991,7 +1003,14 @@ internal sealed partial class WindowsJob : IDisposable
                 }
                 if (ok && DetachedPlanning.IsCompleteIdList(buffer, nint.Size))
                 {
-                    return new DetachedGroupFacts { Opened = true, Queried = true, ProcessIds = DetachedPlanning.DecodeProcessIds(buffer, nint.Size) };
+                    return new DetachedGroupFacts
+                    {
+                        Opened = true,
+                        Queried = true,
+                        ProcessIds = DetachedPlanning.DecodeProcessIds(buffer, nint.Size),
+                        CpuTime = cpuTime,
+                        CpuTimeError = cpuTimeError,
+                    };
                 }
                 if (ok)
                 {
@@ -1009,7 +1028,7 @@ internal sealed partial class WindowsJob : IDisposable
                 var assigned = DetachedPlanning.AssignedProcessCount(buffer);
                 buffer = new byte[DetachedPlanning.ProcessIdListOffset + nint.Size * (assigned + 16)];
             }
-            return new DetachedGroupFacts { Opened = true, QueryError = error };
+            return new DetachedGroupFacts { Opened = true, QueryError = error, CpuTime = cpuTime, CpuTimeError = cpuTimeError };
         }
         finally
         {

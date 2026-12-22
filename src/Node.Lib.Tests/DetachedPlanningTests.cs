@@ -1,3 +1,4 @@
+using System.Globalization;
 using Node.Lib.Processes;
 using Shouldly;
 using Xunit;
@@ -746,6 +747,124 @@ public sealed class DetachedPlanningTests
         members.Reason.ShouldNotBeNull().ShouldContain("empty");
     }
 
+    // CPU time
+
+    private static readonly TimeSpan Used = TimeSpan.FromMilliseconds(420);
+
+    [Fact]
+    public void AReadAccountingIsTheCpuTime()
+    {
+        var members = DetachedPlanning.WindowsGroupMembers(new DetachedGroupFacts { Opened = true, Queried = true, ProcessIds = [5, 9], CpuTime = Used });
+        members.Found.ShouldBeTrue();
+        members.CpuTime.ShouldBe(Used);
+        members.Reason.ShouldNotBeNull().ShouldNotContain("CPU time");
+    }
+
+    [Fact]
+    public void ARefusedAccountingKeepsTheIdsAndSaysWhy()
+    {
+        var members = DetachedPlanning.WindowsGroupMembers(new DetachedGroupFacts { Opened = true, Queried = true, ProcessIds = [5, 9], CpuTimeError = "Access is denied." });
+        members.Found.ShouldBeTrue();
+        members.ProcessIds.ShouldBe([5, 9]);
+        members.CpuTime.ShouldBeNull();
+        members.Reason.ShouldNotBeNull().ShouldContain("CPU time could not be read (Access is denied.)");
+    }
+
+    [Fact]
+    public void ARefusedIdListStillCarriesTheCpuTimeAndIsNotFound()
+    {
+        var members = DetachedPlanning.WindowsGroupMembers(new DetachedGroupFacts { Opened = true, QueryError = "Access is denied.", CpuTime = Used });
+        members.Found.ShouldBeFalse();
+        members.CpuTime.ShouldBe(Used);
+        members.Reason.ShouldNotBeNull().ShouldContain("process list could not be read");
+        members.Reason.ShouldNotContain("CPU time");
+    }
+
+    [Fact]
+    public void BothRefusedSaysBoth()
+    {
+        var members = DetachedPlanning.WindowsGroupMembers(new DetachedGroupFacts { Opened = true, QueryError = "list refused", CpuTimeError = "accounting refused" });
+        members.Found.ShouldBeFalse();
+        members.CpuTime.ShouldBeNull();
+        members.Reason.ShouldNotBeNull().ShouldContain("list refused");
+        members.Reason.ShouldContain("accounting refused");
+    }
+
+    private const string CpuStat = "/sys/fs/cgroup/user.slice/g.scope/cpu.stat";
+
+    [Theory]
+    [InlineData("usage_usec 420000\nuser_usec 300000\nsystem_usec 120000\n")]
+    [InlineData("user_usec 300000\nsystem_usec 120000\nusage_usec 420000\n")]
+    public void ALinuxScopeSaysTheCpuTimeOfItsCpuStatWithNoFurtherRun(string stat)
+    {
+        var tools = ScopeTools(procs: "7\n");
+        tools.Texts[CpuStat] = stat;
+        var members = DetachedUnixPlanner.ReadGroup(tools, ContainmentOsKind.Linux, "g", null);
+        members.CpuTime.ShouldBe(Used);
+        members.Reason.ShouldNotBeNull().ShouldNotContain("CPU time");
+        tools.Ran.ShouldBe([Show]);
+    }
+
+    [Fact]
+    public void AMissingCpuStatGivesNoCpuTimeAndSaysSo()
+    {
+        var members = DetachedUnixPlanner.ReadGroup(ScopeTools(procs: "7\n"), ContainmentOsKind.Linux, "g", null);
+        members.Found.ShouldBeTrue();
+        members.CpuTime.ShouldBeNull();
+        members.Reason.ShouldNotBeNull().ShouldContain($"no CPU time: {CpuStat} could not be read");
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("usage_usec\n")]
+    [InlineData("usage_usec lots\n")]
+    [InlineData("usage_usec -5\n")]
+    [InlineData("usage_usec 9223372036854775807\n")]
+    [InlineData("usage_usec 99999999999999999999\n")]
+    [InlineData("usage_usec_extra 5\n")]
+    [InlineData("nr_periods 0\nnr_throttled 0\nthrottled_time 0\n")]
+    public void ACpuStatWithoutAReadableUsageGivesNoCpuTimeAndSaysSo(string stat)
+    {
+        var tools = ScopeTools(procs: "7\n");
+        tools.Texts[CpuStat] = stat;
+        var members = DetachedUnixPlanner.ReadGroup(tools, ContainmentOsKind.Linux, "g", null);
+        members.Found.ShouldBeTrue();
+        members.CpuTime.ShouldBeNull();
+        members.Reason.ShouldNotBeNull().ShouldContain("has no readable usage_usec");
+    }
+
+    [Fact]
+    public void AProcessGroupAloneHasNoCpuTimeAndSaysSo()
+    {
+        var tools = ScopeTools(cgroup: "");
+        Process(tools, 500, "500 (setsid) S 1 500 500 0 -1");
+        var members = DetachedUnixPlanner.ReadGroup(tools, ContainmentOsKind.Linux, "g", 500);
+        members.Found.ShouldBeTrue();
+        members.CpuTime.ShouldBeNull();
+        members.Reason.ShouldNotBeNull().ShouldContain("a process group has no accounting");
+    }
+
+    [Theory]
+    [InlineData(true, "group found: 2 processes (5, 9), 0.42 s of CPU time; why")]
+    [InlineData(false, "group not found, 0.42 s of CPU time; why")]
+    public void ToStringNamesTheCpuTimeInInvariantSeconds(bool found, string expected)
+    {
+        var before = CultureInfo.CurrentCulture;
+        var comma = (CultureInfo)CultureInfo.InvariantCulture.Clone();
+        comma.NumberFormat.NumberDecimalSeparator = ",";
+        CultureInfo.CurrentCulture = comma;
+        try
+        {
+            var members = new DetachedGroupMembers { Found = found, ProcessIds = found ? [5, 9] : [], Reason = "why" };
+            (members with { CpuTime = Used }).ToString().ShouldBe(expected);
+            members.ToString().ShouldBe(found ? "group found: 2 processes (5, 9); why" : "group not found; why");
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = before;
+        }
+    }
+
     private const string Show = "systemctl --user show --property=ControlGroup --value g.scope";
 
     private static FakeTools ScopeTools(string cgroup = "/user.slice/g.scope", string? procsPath = null, string? procs = null)
@@ -863,6 +982,7 @@ public sealed class DetachedPlanningTests
         var tools = new FakeTools();
         var members = DetachedUnixPlanner.ReadGroup(tools, ContainmentOsKind.MacOS, "g", 500);
         members.Found.ShouldBeFalse();
+        members.CpuTime.ShouldBeNull();
         members.Reason.ShouldNotBeNull().ShouldContain("macOS");
         tools.Ran.ShouldBeEmpty();
     }

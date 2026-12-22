@@ -245,6 +245,49 @@ public sealed class DetachedProcessIntegrationTests
 
     [Fact]
     [SupportedOSPlatform("windows")]
+    public async Task AGroupsCpuTimeKeepsWhatAnEndedProcessUsed()
+    {
+        RealChild.NeedWindows();
+        var file = TempFile();
+        var group = $"node-lib-test-{Guid.NewGuid():N}";
+        Process? grandchild = null;
+        using var detached = Start(new DetachedOptions { GroupName = group, OutputPath = file }, "spawn", Seconds);
+        var child = detached.Process.ShouldNotBeNull();
+        try
+        {
+            NeedApplied(detached, DetachedHold.Group);
+            NeedApplied(detached, DetachedHold.Output);
+
+            var (_, grandchildId) = await ReadPids(file);
+            grandchild = Process.GetProcessById(grandchildId);
+            _ = grandchild.SafeHandle;
+
+            var both = DetachedProcess.ReadGroup(group);
+            var used = both.CpuTime.ShouldNotBeNull(both.ToString());
+            used.ShouldBeGreaterThan(TimeSpan.Zero);
+
+            grandchild.Kill();
+            await WaitForExit(grandchild);
+            child.HasExited.ShouldBeFalse("the direct child holds the job's name");
+
+            var one = DetachedProcess.ReadGroup(group);
+            one.CpuTime.ShouldNotBeNull(one.ToString()).ShouldBeGreaterThanOrEqualTo(used);
+        }
+        finally
+        {
+            DetachedProcess.TryEndGroup(group);
+            RealChild.KillQuietly(child);
+            if (grandchild is not null)
+            {
+                RealChild.KillQuietly(grandchild);
+                grandchild.Dispose();
+            }
+            File.Delete(file);
+        }
+    }
+
+    [Fact]
+    [SupportedOSPlatform("windows")]
     public async Task ALeafWhoseParentExitedIsStillAMemberOfTheGroup()
     {
         RealChild.NeedWindows();
@@ -548,6 +591,14 @@ public sealed class DetachedProcessIntegrationTests
             var members = DetachedProcess.ReadGroup(group);
             members.Found.ShouldBeTrue(members.ToString());
             members.Contains(child.Id).ShouldBeTrue();
+
+            // Only a cgroup v2 host has the usage in cpu.stat.
+            if (File.Exists("/sys/fs/cgroup/cgroup.controllers"))
+            {
+                var used = members.CpuTime.ShouldNotBeNull(members.ToString());
+                var again = DetachedProcess.ReadGroup(group);
+                again.CpuTime.ShouldNotBeNull(again.ToString()).ShouldBeGreaterThanOrEqualTo(used);
+            }
         }
         finally
         {
