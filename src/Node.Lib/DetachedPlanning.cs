@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Globalization;
 
 namespace Node.Lib.Processes;
 
@@ -32,7 +33,7 @@ internal sealed record DetachedFacts
     public string? OutputError { get; init; }
 }
 
-/// <summary>What a Windows group read met: the job opened by name, its list queried, the ids it gave. A step not reached stays false with the error of the step that stopped it.</summary>
+/// <summary>What a Windows group read met: the job opened by name, its accounting and its list queried, what they gave. A step not reached stays false with the error of the step that stopped it.</summary>
 internal sealed record DetachedGroupFacts
 {
     public bool Opened { get; init; }
@@ -40,6 +41,10 @@ internal sealed record DetachedGroupFacts
     public bool Queried { get; init; }
     public string? QueryError { get; init; }
     public ImmutableArray<int> ProcessIds { get; init; } = [];
+
+    /// <summary>The job accounting's user plus kernel time; null when the job was not opened or the query was refused.</summary>
+    public TimeSpan? CpuTime { get; init; }
+    public string? CpuTimeError { get; init; }
 }
 
 /// <summary>
@@ -240,15 +245,24 @@ internal static class DetachedPlanning
         {
             return new DetachedGroupMembers { Found = false, Reason = $"the job object could not be opened by that name ({facts.OpenError ?? "it does not exist, or its last handle is closed"})" };
         }
+        // The accounting is its own query, so it is said and carried whatever became of the list.
+        var noCpuTime = facts.CpuTime is null ? $"; its CPU time could not be read ({facts.CpuTimeError ?? "the query was refused"})" : "";
         if (!facts.Queried)
         {
-            return new DetachedGroupMembers { Found = false, Reason = $"the job object was opened but its process list could not be read ({facts.QueryError ?? "the query was refused"})" };
+            return new DetachedGroupMembers
+            {
+                Found = false,
+                CpuTime = facts.CpuTime,
+                Reason = $"the job object was opened but its process list could not be read ({facts.QueryError ?? "the query was refused"}){noCpuTime}",
+            };
         }
+        var read = facts.ProcessIds.IsEmpty ? "the job object's process list is empty" : $"read the job object's process list ({facts.ProcessIds.Length} process{(facts.ProcessIds.Length == 1 ? "" : "es")})";
         return new DetachedGroupMembers
         {
             Found = true,
             ProcessIds = facts.ProcessIds,
-            Reason = facts.ProcessIds.IsEmpty ? "the job object's process list is empty" : $"read the job object's process list ({facts.ProcessIds.Length} process{(facts.ProcessIds.Length == 1 ? "" : "es")})",
+            CpuTime = facts.CpuTime,
+            Reason = read + noCpuTime,
         };
     }
 }
@@ -475,7 +489,8 @@ internal static class DetachedUnixPlanner
     /// <summary>
     /// Reads a group's members through the tools. Linux: the scope's cgroup.procs (the scope unit's ControlGroup, under the v2
     /// root, then the v1 and hybrid ones) and, for a process id above 1, the members of its process group (the session setsid
-    /// made), as their union, sorted and distinct. A process id alone finds a group whatever the name (a host with no systemd
+    /// made), as their union, sorted and distinct. The CPU time is the scope's alone, from the cpu.stat beside the cgroup.procs
+    /// read (cgroup v2), since a process group has no accounting. A process id alone finds a group whatever the name (a host with no systemd
     /// has no scope to check the name against), and the reason says so. macOS has no group, so it runs nothing and is not found.
     /// </summary>
     internal static DetachedGroupMembers ReadGroup(IUnixTools tools, ContainmentOsKind os, string name, int? processId)
@@ -487,6 +502,8 @@ internal static class DetachedUnixPlanner
 
         var ids = new SortedSet<int>();
         var scopeRead = false;
+        TimeSpan? cpuTime = null;
+        var noCpuTime = "";
         var unit = $"{ScopeUnit(name)}.scope";
         string scopeSaid;
         var shown = tools.Run("systemctl", "--user", "show", "--property=ControlGroup", "--value", unit);
@@ -507,6 +524,7 @@ internal static class DetachedUnixPlanner
         {
             string? procs = null;
             string? readFrom = null;
+            string? cgroupFolder = null;
             foreach (var root in CgroupRoots)
             {
                 var path = $"{root}{cgroup}/cgroup.procs";
@@ -514,6 +532,7 @@ internal static class DetachedUnixPlanner
                 {
                     procs = text;
                     readFrom = path;
+                    cgroupFolder = $"{root}{cgroup}";
                     break;
                 }
             }
@@ -532,6 +551,13 @@ internal static class DetachedUnixPlanner
                     }
                 }
                 scopeSaid = $"read {readFrom} of {unit}";
+
+                var statPath = $"{cgroupFolder}/cpu.stat";
+                var stat = tools.ReadText(statPath);
+                cpuTime = stat is null ? null : CpuUsage(stat);
+                noCpuTime = stat is null ? $"; no CPU time: {statPath} could not be read"
+                    : cpuTime is null ? $"; no CPU time: {statPath} has no readable usage_usec"
+                    : "";
             }
         }
 
@@ -560,8 +586,10 @@ internal static class DetachedUnixPlanner
         {
             Found = found,
             ProcessIds = [.. ids],
+            CpuTime = cpuTime,
             Reason = $"{scopeSaid}; {groupSaid}" + (found && ids.Count == 0 ? "; the scope holds no process" : "")
-                + (!scopeRead && ids.Count > 0 ? "; found by process group alone, so the name was not checked" : ""),
+                + (!scopeRead && ids.Count > 0 ? "; found by process group alone, so the name was not checked; no CPU time: a process group has no accounting" : "")
+                + noCpuTime,
         };
 
         static int? ProcessGroupOf(string stat)
@@ -575,6 +603,26 @@ internal static class DetachedUnixPlanner
             var fields = stat[(close + 1)..].Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
             return fields.Length > 2 && int.TryParse(fields[2], out var pgrp) ? pgrp : null;
         }
+    }
+
+    /// <summary>
+    /// The CPU time a cgroup v2 cpu.stat says its processes have used, ended ones included: the line whose key is exactly
+    /// usage_usec, in microseconds. Null when there is no such line (cgroup v1) or its value is not a number a
+    /// <see cref="TimeSpan"/> holds.
+    /// </summary>
+    internal static TimeSpan? CpuUsage(string cpuStat)
+    {
+        foreach (var line in cpuStat.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (line.Split(' ', StringSplitOptions.RemoveEmptyEntries) is ["usage_usec", var value])
+            {
+                return long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var microseconds)
+                    && microseconds <= TimeSpan.MaxValue.Ticks / TimeSpan.TicksPerMicrosecond
+                    ? TimeSpan.FromTicks(microseconds * TimeSpan.TicksPerMicrosecond)
+                    : null;
+            }
+        }
+        return null;
     }
 
     /// <summary>

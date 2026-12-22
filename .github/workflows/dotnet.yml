@@ -57,6 +57,14 @@ env:
   # Not included: Windows cannot read a tree whose direct child exited, since the job's name dies with it; macOS has no group;
   # a v2 scope's nested cgroups are not walked.
   # Behaviour change: none for existing APIs; IUnixTools is internal.
+  # 2.3: DetachedGroupMembers.CpuTime says the user plus kernel time of every process that was ever in a named group, ended
+  # ones included, so a consumer can tell a working job from an idle one. Windows reads the job object's accounting through
+  # the handle ReadGroup already opens; Linux reads usage_usec from the scope's cgroup v2 cpu.stat.
+  # Not included: macOS has none; on Windows it goes with the job's name when the direct child exits; on Linux it is the
+  # scope's alone (a ContainedProcess under the tree that moved to a scope of its own is not counted) and is null on cgroup
+  # v1 or when only the process group was read.
+  # Behaviour change: ToString() names the CPU time when there is one, and Reason also says why there is none. No existing
+  # API changed.
   VERSION_REV: ${{ github.run_attempt }}
   VERSION_HASH: +${{ github.sha }}
   BUILD_CONF: Release

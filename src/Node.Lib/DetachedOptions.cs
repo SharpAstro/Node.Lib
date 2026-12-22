@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Globalization;
 using System.Text;
 
 namespace Node.Lib.Processes;
@@ -176,13 +177,24 @@ public sealed record DetachedGroupMembers
     /// <summary>What was read, or why nothing could be.</summary>
     public string? Reason { get; init; }
 
+    /// <summary>
+    /// The user plus kernel CPU time of every process that was ever in the group, ended ones included; null when it could not
+    /// be read, with <see cref="Reason"/> saying why. It can be set while <see cref="Found"/> is false (Windows, when only the
+    /// process id list was refused).
+    /// </summary>
+    public TimeSpan? CpuTime { get; init; }
+
     /// <summary>True when <paramref name="processId"/> is one of the members.</summary>
     public bool Contains(int processId) => ProcessIds.Contains(processId);
 
-    /// <summary>A line an app can show, such as "group found: 3 processes (12, 40, 77)".</summary>
+    /// <summary>A line an app can show, such as "group found: 3 processes (12, 40, 77), 0.42 s of CPU time".</summary>
     public override string ToString()
     {
         var state = Found ? $"group found: {ProcessIds.Length} process{(ProcessIds.Length == 1 ? "" : "es")} ({string.Join(", ", ProcessIds)})" : "group not found";
+        if (CpuTime is { } cpu)
+        {
+            state = string.Create(CultureInfo.InvariantCulture, $"{state}, {cpu.TotalSeconds:0.00} s of CPU time");
+        }
         return Reason is null ? state : $"{state}; {Reason}";
     }
 }
