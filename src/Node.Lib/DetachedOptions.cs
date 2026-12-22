@@ -163,8 +163,8 @@ public sealed record DetachedReport
 }
 
 /// <summary>
-/// The member process ids of a named group, as <see cref="DetachedProcess.ReadGroup"/> read them. Every member is init-only, so
-/// a later one is an addition, not a binary break.
+/// The member process ids of a named group and the CPU time it has used, as <see cref="DetachedProcess.ReadGroup"/> read them.
+/// Every member is init-only, so a later one is an addition, not a binary break.
 /// </summary>
 public sealed record DetachedGroupMembers
 {
@@ -180,7 +180,8 @@ public sealed record DetachedGroupMembers
     /// <summary>
     /// The user plus kernel CPU time of every process that was ever in the group, ended ones included; null when it could not
     /// be read, with <see cref="Reason"/> saying why. It can be set while <see cref="Found"/> is false (Windows, when only the
-    /// process id list was refused).
+    /// process id list was refused). Null on macOS, on cgroup v1 and on a read by process group alone. On Linux it is the
+    /// scope's alone, so a <see cref="ContainedProcess"/> under the tree that moved to a scope of its own is not counted.
     /// </summary>
     public TimeSpan? CpuTime { get; init; }
 
