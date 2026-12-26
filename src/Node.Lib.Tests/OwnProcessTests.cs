@@ -45,6 +45,15 @@ public sealed class OwnProcessTests
     }
 
     [Fact]
+    public void EitherBreakawayFlagAllowsBreakaway()
+    {
+        OwnProcess.AllowsBreakaway(Information(0x800)).ShouldBeTrue("asked breakaway");
+        OwnProcess.AllowsBreakaway(Information(0x1000 | 0x2000)).ShouldBeTrue("silent breakaway");
+        OwnProcess.AllowsBreakaway(Information(0x2000 | 0x8 | 0x100)).ShouldBeFalse("kill-on-close and other limits allow none");
+        OwnProcess.AllowsBreakaway([]).ShouldBeFalse();
+    }
+
+    [Fact]
     public void TheRealReadsNeverThrowOnAnyOperatingSystem()
     {
         // Whatever the test host sits in (a job on a CI runner, a cgroup on Linux, nothing on macOS), the answers are values, not exceptions.

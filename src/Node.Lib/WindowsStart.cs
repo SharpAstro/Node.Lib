@@ -5,7 +5,7 @@ using System.Runtime.Versioning;
 namespace Node.Lib.Processes;
 
 /// <summary>A child that was just created. The caller closes both handles.</summary>
-/// <param name="InJobs">Whether it was born in the jobs it was given; false when the system refused that and it was created without them.</param>
+/// <param name="InJobs">Whether it was born in all the jobs it was given; false when the system refused that and it was created in the guard alone, or in none.</param>
 internal readonly record struct CreatedProcess(nint Process, nint Thread, int ProcessId, bool InJobs);
 
 /// <summary>The three standard streams a child gets.</summary>
@@ -32,15 +32,29 @@ internal static unsafe partial class WindowsStart
     internal static Action<int>? WhileSuspended;
 
     /// <summary>
-    /// Creates a child, born in <paramref name="jobs"/> (the outermost first). Where that is refused (a Windows before 10 knows no such list, and
-    /// a job this process is in may allow no other inside it) it is created without them; when something else was wrong, that second try says what.
+    /// Creates a child, born in <paramref name="job"/> and inside it in <paramref name="guard"/> (0 for either one that is not wanted). Where that
+    /// is refused (a Windows before 10 knows no such list, and a job may not go inside the one this process is in) it is created in the guard
+    /// alone, so it still ends with this process while suspended, and where that is refused too, in none; when something else was wrong, the last
+    /// try says what.
     /// Only <paramref name="inheritable"/> is inherited, made inheritable inside the BCL's process-creation lock for the call alone.
     /// </summary>
     public static bool TryCreate(string commandLine, string environmentBlock, string? workingDirectory, uint flags, StandardHandles? standard, nint[] inheritable,
-        nint[] jobs, out CreatedProcess child, out int error)
+        nint job, nint guard, out CreatedProcess child, out int error)
     {
-        var created = jobs.Length > 0 && TryCreateIn(jobs, commandLine, environmentBlock, workingDirectory, flags, standard, inheritable, out child, out error)
-            || TryCreateIn([], commandLine, environmentBlock, workingDirectory, flags, standard, inheritable, out child, out error);
+        child = default;
+        error = 0;
+        nint[] jobs = [.. new[] { job, guard }.Where(handle => handle != 0)];
+        var created = jobs.Length > 0 && TryCreateIn(jobs, commandLine, environmentBlock, workingDirectory, flags, standard, inheritable, out child, out error);
+        if (!created && job != 0 && guard != 0
+            && TryCreateIn([guard], commandLine, environmentBlock, workingDirectory, flags, standard, inheritable, out child, out error))
+        {
+            child = child with { InJobs = false };
+            created = true;
+        }
+        if (!created)
+        {
+            created = TryCreateIn([], commandLine, environmentBlock, workingDirectory, flags, standard, inheritable, out child, out error);
+        }
         if (created && (flags & CreateSuspended) != 0)
         {
             WhileSuspended?.Invoke(child.ProcessId);

@@ -74,12 +74,12 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
 
         using var pipes = new StdioPipes(start);
         // Whatever the plan asks: until it is resumed the child ends with this process, however this process ends.
-        using var guard = WindowsJob.CreateStartGuard();
+        using var guard = WindowsJob.CreateStartGuard(breakaway: OwnProcess.MayBreakAway());
         var inheritable = pipes.ChildHandles();
         if (!WindowsStart.TryCreate(commandLine, block, string.IsNullOrEmpty(start.WorkingDirectory) ? null : start.WorkingDirectory,
                 CreateSuspendedFlag | CreateUnicodeEnvironment | (start.CreateNoWindow ? CreateNoWindowFlag : 0),
                 inheritable.Length > 0 ? new StandardHandles(pipes.ChildInput, pipes.ChildOutput, pipes.ChildError) : null, inheritable,
-                guard is null ? [] : [guard.Handle], out var child, out var createError))
+                job: 0, guard?.Handle ?? 0, out var child, out var createError))
         {
             throw new Win32Exception(createError, $"Could not start {commandLine}");
         }
@@ -765,17 +765,20 @@ internal sealed partial class WindowsJob : IDisposable
 
     /// <summary>
     /// A job for a child to be born in while it is created suspended: it ends the child when this process ends, or closes it, before
-    /// <see cref="WindowsStart.Resume"/> has let go. After that it limits nothing, and what the child starts is in the jobs it would
-    /// be in without this one (both breakaway flags). Null when it cannot be made: the child is then started without one.
+    /// <see cref="WindowsStart.Resume"/> has let go. After that it limits nothing, but the child stays in it, and where no job is inside it
+    /// the guard is what a CreateProcess of the child's that asks to break away is answered by. So <paramref name="breakaway"/> must say what
+    /// the jobs outside it would: true gives it both breakaway flags (what the child starts is then not in it either), false gives it neither,
+    /// so that such a start is refused rather than told it broke away when it only left the guard. Null when it cannot be made: the child is
+    /// then started without one.
     /// </summary>
-    public static WindowsJob? CreateStartGuard()
+    public static WindowsJob? CreateStartGuard(bool breakaway)
     {
         if (Create(out _) is not { } job)
         {
             return null;
         }
         var limits = new ExtendedLimits();
-        limits.Basic.LimitFlags = LimitKillOnJobClose | LimitBreakawayOk | LimitSilentBreakawayOk;
+        limits.Basic.LimitFlags = LimitKillOnJobClose | (breakaway ? LimitBreakawayOk | LimitSilentBreakawayOk : 0);
         if (!job.Set(limits, out _))
         {
             job.Dispose();
