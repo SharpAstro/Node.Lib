@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Runtime.Versioning;
+using Microsoft.Win32.SafeHandles;
 using Node.Lib.Processes;
 using Shouldly;
 using Xunit;
@@ -85,30 +87,22 @@ public sealed class SuspendedStartTests
     }
 
     [Fact]
-    public async Task AStarterWhoseJobAllowsNoOtherInsideStillStartsItsChild()
+    [SupportedOSPlatform("windows")]
+    public async Task AChildWhoseJobsAreRefusedIsCreatedWithoutThem()
     {
         RealChild.NeedWindows();
         var token = TestContext.Current.CancellationToken;
-        var start = RealChild.Child("no-nesting", "hello");
-        start.RedirectStandardOutput = true;
-        using var starter = Process.Start(start).ShouldNotBeNull();
-        try
-        {
-            var lines = (await starter.StandardOutput.ReadToEndAsync(token).WaitAsync(Deadline, token)).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            await starter.WaitForExitAsync(token).WaitAsync(Deadline, token);
-            if (starter.ExitCode == 4)
-            {
-                Assert.Skip("This test run is in a job itself, so the test child cannot be put in one that allows no other inside.");
-            }
-            starter.ExitCode.ShouldBe(0);
-            lines.Length.ShouldBe(2);
-            lines[0].ShouldBe("hello", "the child ran all the same");
-            lines[1].ShouldStartWith("NotApplied");
-            lines[1].ShouldContain("AssignProcessToJobObject", customMessage: "and the report says that it does not die with its parent");
-        }
-        finally
-        {
-            RealChild.KillQuietly(starter);
-        }
+        // An event in place of a job, which the creation refuses as a Windows before 10 refuses every job.
+        using var notAJob = new ManualResetEvent(false);
+        WindowsStart.TryCreate(DetachedProcess.CommandLine(RealChild.TestChild, ["echo", "hello"]), DetachedProcess.EnvironmentBlock(new Dictionary<string, string?>()), null,
+            DetachedPlanning.CreateNoWindow | DetachedPlanning.CreateUnicodeEnvironment, null, [], [notAJob.SafeWaitHandle.DangerousGetHandle()], out var child, out var error).ShouldBeTrue();
+        using var process = new SafeProcessHandle(child.Process, ownsHandle: true);
+        using var thread = new SafeFileHandle(child.Thread, ownsHandle: true);
+        error.ShouldBe(0);
+        child.InJobs.ShouldBeFalse();
+
+        using var opened = Process.GetProcessById(child.ProcessId); // the handle above keeps the id the child's
+        await opened.WaitForExitAsync(token).WaitAsync(Deadline, token);
+        opened.ExitCode.ShouldBe(0, "it ran all the same");
     }
 }

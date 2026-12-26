@@ -32,8 +32,8 @@ internal static unsafe partial class WindowsStart
     internal static Action<int>? WhileSuspended;
 
     /// <summary>
-    /// Creates a child, born in <paramref name="jobs"/> (the outermost first). Where that is refused, by a job of this process that lets no other
-    /// be nested or by a Windows before 10, it is created without them; when something else was wrong, that second try says what.
+    /// Creates a child, born in <paramref name="jobs"/> (the outermost first). Where that is refused (a Windows before 10 knows no such list, and
+    /// a job this process is in may allow no other inside it) it is created without them; when something else was wrong, that second try says what.
     /// Only <paramref name="inheritable"/> is inherited, made inheritable inside the BCL's process-creation lock for the call alone.
     /// </summary>
     public static bool TryCreate(string commandLine, string environmentBlock, string? workingDirectory, uint flags, StandardHandles? standard, nint[] inheritable,

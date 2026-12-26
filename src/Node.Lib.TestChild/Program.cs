@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using Node.Lib.Processes;
 
@@ -27,8 +26,6 @@ using Node.Lib.Processes;
 //                     there: at moment 1 the child was just created, at moment 2 it is about to be resumed. Writes the child's pid, flushes, sleeps
 //                     <seconds>, lets the start go on and exits. how: contained (dies with its parent), free (contained, without that),
 //                     idle (detached, with a priority) or group (detached, with a group name)
-//   no-nesting <line>  (Windows) puts itself in a job that allows no other inside, starts a contained child in echo mode and writes the child's
-//                     <line> and what became of dies-with-parent, each on its own line; exits 4 when it cannot be put in such a job
 //   loopback <bytes>  waits for one line on stdin (a blocking read), then listens on 127.0.0.1 port 0, connects to itself, sends <bytes>
 //                     and reads them back, with socket timeouts as its deadline; exits 0 (1 when the bytes did not come back)
 return args switch
@@ -45,7 +42,6 @@ return args switch
     ["both", var output, var error] => Both(output, error),
     ["own-process"] => OwnProcessReport(),
     ["stall", var how, var moment, var seconds] when OperatingSystem.IsWindows() => Stall(how, int.Parse(moment), int.Parse(seconds)),
-    ["no-nesting", var line] when OperatingSystem.IsWindows() => NoNesting(line),
     ["loopback", var bytes] => Loopback(int.Parse(bytes)),
     ["launch", var seconds] => Launch(int.Parse(seconds)),
     ["orphan", var seconds] => Orphan(int.Parse(seconds)),
@@ -167,29 +163,6 @@ static int Stall(string how, int moment, int seconds)
     return 0;
 }
 
-[SupportedOSPlatform("windows")]
-static int NoNesting(string line)
-{
-    // A job with a restriction on the user interface takes part in no nesting. Its handle stays open: this process is in it to its end.
-    var job = WindowsContainmentOs.CreateJobObject(0, null);
-    var restrictions = Native.LimitHandles;
-    if (!Native.SetInformationJobObject(job, Native.BasicUiRestrictions, ref restrictions, sizeof(uint)) || !WindowsContainmentOs.AssignProcessToJobObject(job, Process.GetCurrentProcess().Handle))
-    {
-        return 4;
-    }
-
-    var start = new ProcessStartInfo(Environment.ProcessPath!) { CreateNoWindow = true, RedirectStandardOutput = true };
-    start.ArgumentList.Add("echo");
-    start.ArgumentList.Add(line);
-    using var child = ContainedProcess.Start(start, new ProcessLimits());
-    using var output = new StreamReader(child.StandardOutput!);
-    Console.Out.WriteLine(output.ReadToEnd().Trim());
-    var outcome = child.Report.Of(ContainedLimit.DiesWithParent)!;
-    Console.Out.WriteLine($"{outcome.Status}: {outcome.Reason}");
-    Console.Out.Flush();
-    return 0;
-}
-
 static int Launch(int seconds)
 {
     var start = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, CreateNoWindow = true };
@@ -298,15 +271,6 @@ static int Cat()
 
 static int Usage()
 {
-    Console.Error.WriteLine("usage: sleep <seconds> | alloc <MB> | parent <seconds> | hold <seconds> | cwd | env <NAME> | echo <args...> | cat | spawn <seconds> | both <out> <err> | loopback <bytes> | launch <seconds> | orphan <seconds> | read-group <name> [pid] | end-group <name> [pid] | stall <how> <moment> <seconds> | no-nesting <line>");
+    Console.Error.WriteLine("usage: sleep <seconds> | alloc <MB> | parent <seconds> | hold <seconds> | cwd | env <NAME> | echo <args...> | cat | spawn <seconds> | both <out> <err> | loopback <bytes> | launch <seconds> | orphan <seconds> | read-group <name> [pid] | end-group <name> [pid] | stall <how> <moment> <seconds>");
     return 2;
-}
-
-internal static class Native
-{
-    internal const int BasicUiRestrictions = 4; // JobObjectBasicUIRestrictions
-    internal const uint LimitHandles = 1;       // JOB_OBJECT_UILIMIT_HANDLES
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    internal static extern bool SetInformationJobObject(nint job, int informationClass, ref uint information, int size);
 }
