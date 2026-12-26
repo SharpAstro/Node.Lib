@@ -65,15 +65,17 @@ public sealed partial class DetachedProcess
             var needsJob = DetachedPlanning.NeedsJob(options);
             string? jobError = null;
             using var job = needsJob ? WindowsJob.Create(out jobError, options.GroupName) : null;
-            using var guard = needsJob ? WindowsJob.CreateStartGuard() : null;
-            nint[] jobs = [.. new[] { job, guard }.OfType<WindowsJob>().Select(j => j.Handle)];
+            // Under the group's or priority's job the guard allows no breakaway, as that job allows none: the guard is the innermost job and would
+            // otherwise say yes for it. With no such job (none could be made) it answers for this process's own.
+            using var guard = needsJob ? WindowsJob.CreateStartGuard(breakaway: job is null && OwnProcess.MayBreakAway()) : null;
+            nint jobHandle = job?.Handle ?? 0, guardHandle = guard?.Handle ?? 0;
             StandardHandles? standard = file != 0 ? new StandardHandles(nul, file, file) : null;
             nint[] inheritable = file != 0 ? [nul, file] : [];
 
             var breakawayRefused = false;
-            if (!WindowsStart.TryCreate(commandLine, block, workingDirectory, DetachedPlanning.Flags(options, breakaway: true), standard, inheritable, jobs, out var child, out var error))
+            if (!WindowsStart.TryCreate(commandLine, block, workingDirectory, DetachedPlanning.Flags(options, breakaway: true), standard, inheritable, jobHandle, guardHandle, out var child, out var error))
             {
-                if (error == ErrorAccessDenied && WindowsStart.TryCreate(commandLine, block, workingDirectory, DetachedPlanning.Flags(options, breakaway: false), standard, inheritable, jobs, out child, out error))
+                if (error == ErrorAccessDenied && WindowsStart.TryCreate(commandLine, block, workingDirectory, DetachedPlanning.Flags(options, breakaway: false), standard, inheritable, jobHandle, guardHandle, out child, out error))
                 {
                     breakawayRefused = true;
                 }

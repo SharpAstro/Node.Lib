@@ -9,7 +9,8 @@ namespace Node.Lib.Tests;
 
 /// <summary>
 /// On Windows a child is created suspended, so that it is under its limits before it runs. These cases are about that moment: a starter that
-/// is killed in it takes the child along (it stayed suspended for ever before), and once the start is over nothing of it holds the child.
+/// is killed in it takes the child along (it stayed suspended for ever before). Once the start is over nothing of it ends the child, and a
+/// start from inside the child is answered about breakaway as it would be without it.
 /// Real processes (Node.Lib.TestChild, which sleeps, never spins, and ends by itself), each wait under a deadline, each process ended in a finally.
 /// </summary>
 [Trait("Category", "Integration")]
@@ -76,6 +77,69 @@ public sealed class SuspendedStartTests
     }
 
     [Fact]
+    public async Task AStarterKilledWhileItsChildIsRefusedByTheGroupsJobTakesTheChildAlong()
+    {
+        RealChild.NeedWindows();
+        var token = TestContext.Current.CancellationToken;
+        var group = $"node-lib-test-{Guid.NewGuid():N}";
+        using var member = DetachedProcess.Start(RealChild.TestChild, ["sleep", Seconds], AppContext.BaseDirectory, new Dictionary<string, string?>(), new DetachedOptions { GroupName = group });
+        var start = RealChild.Child("stall", $"group:{group}", "1", Seconds);
+        start.RedirectStandardOutput = true;
+        // The starter is in a job that the group's job is not inside, so the system refuses to create its child in the group.
+        using var starter = ContainedProcess.Start(start, new ProcessLimits());
+        Process? child = null;
+        try
+        {
+            using var output = new StreamReader(starter.StandardOutput.ShouldNotBeNull());
+            var line = await output.ReadLineAsync(token).AsTask().WaitAsync(Deadline, token);
+            child = Process.GetProcessById(int.Parse(line.ShouldNotBeNull()));
+            _ = child.SafeHandle;
+            child.HasExited.ShouldBeFalse("the starter stopped while the child was suspended");
+            DetachedProcess.ReadGroup(group).ProcessIds.ShouldNotContain(child.Id, "the group's job refused it");
+
+            starter.Process.Kill(); // the starter alone; its job stays open, so it is not what ends the child
+
+            await child.WaitForExitAsync(token).WaitAsync(Deadline, token);
+        }
+        finally
+        {
+            RealChild.KillQuietly(starter.Process);
+            if (child is not null)
+            {
+                RealChild.KillQuietly(child);
+                child.Dispose();
+            }
+            if (member.Process is { } other)
+            {
+                RealChild.KillQuietly(other);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("free")]
+    [InlineData("low")]
+    public async Task ADetachedStartFromAChildUnderAJobThatForbidsBreakawaySaysItDidNotBreakAway(string how)
+    {
+        RealChild.NeedWindows();
+        var token = TestContext.Current.CancellationToken;
+        var file = Path.Combine(Path.GetTempPath(), $"node-lib-nest-{Guid.NewGuid():N}.txt");
+        try
+        {
+            // A kill-on-close job that allows no breakaway, around the whole tree: closing it ends what the innermost start left.
+            using var outer = ContainedProcess.Start(RealChild.Child("nest", how, file), new ProcessLimits());
+            await outer.WaitForExitAsync(token).WaitAsync(Deadline + Deadline, token);
+            outer.Process.ExitCode.ShouldBe(0);
+
+            (await File.ReadAllTextAsync(file, token)).ShouldBe("False");
+        }
+        finally
+        {
+            File.Delete(file);
+        }
+    }
+
+    [Fact]
     public async Task AChildThatNeedNotDieWithItsParentRunsOnOnceItIsStarted()
     {
         RealChild.NeedWindows();
@@ -106,14 +170,18 @@ public sealed class SuspendedStartTests
         var token = TestContext.Current.CancellationToken;
         // An event in place of a job, which the creation refuses as a Windows before 10 refuses every job.
         using var notAJob = new ManualResetEvent(false);
+        // Suspended, so it has not exited by the time it is opened by id: an exited process is not found, whatever handles hold it.
         WindowsStart.TryCreate(DetachedProcess.CommandLine(RealChild.TestChild, ["echo", "hello"]), DetachedProcess.EnvironmentBlock(new Dictionary<string, string?>()), null,
-            DetachedPlanning.CreateNoWindow | DetachedPlanning.CreateUnicodeEnvironment, null, [], [notAJob.SafeWaitHandle.DangerousGetHandle()], out var child, out var error).ShouldBeTrue();
+            DetachedPlanning.CreateSuspended | DetachedPlanning.CreateNoWindow | DetachedPlanning.CreateUnicodeEnvironment, null, [],
+            notAJob.SafeWaitHandle.DangerousGetHandle(), guard: 0, out var child, out var error).ShouldBeTrue();
         using var process = new SafeProcessHandle(child.Process, ownsHandle: true);
         using var thread = new SafeFileHandle(child.Thread, ownsHandle: true);
         error.ShouldBe(0);
         child.InJobs.ShouldBeFalse();
 
         using var opened = Process.GetProcessById(child.ProcessId); // the handle above keeps the id the child's
+        _ = opened.SafeHandle;
+        WindowsStart.Resume(child, guard: null).ShouldBeNull();
         await opened.WaitForExitAsync(token).WaitAsync(Deadline, token);
         opened.ExitCode.ShouldBe(0, "it ran all the same");
     }

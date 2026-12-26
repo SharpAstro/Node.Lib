@@ -19,6 +19,8 @@ public static partial class OwnProcess
 {
     private const int JobObjectExtendedLimitInformation = 9;
     private const uint KillOnJobClose = 0x2000;
+    private const uint BreakawayOk = 0x800;
+    private const uint SilentBreakawayOk = 0x1000;
 
     // JOBOBJECT_EXTENDED_LIMIT_INFORMATION is 144 bytes on 64-bit (112 on 32-bit); LimitFlags is the uint at offset 16 of its basic part.
     private static readonly int ExtendedLimitInformationSize = nint.Size == 8 ? 144 : 112;
@@ -28,6 +30,12 @@ public static partial class OwnProcess
     /// The job object this process sits in; null when it is in none, when this is not Windows, or when the process cannot be asked.
     /// When it is in a job whose limits cannot be read, <see cref="OwnJobObject.LimitsRead"/> is false.
     /// </summary>
+    /// <remarks>
+    /// Windows answers for the innermost job alone. A child that <see cref="ContainedProcess"/> started without a job of its own (no CPU cap or
+    /// weight, no memory cap, not idle, not dies-with-parent) is in the job it was born in while suspended, as is a child of
+    /// <see cref="DetachedProcess"/> whose priority or group job was refused. In such a child this says it is in a job that does not kill on
+    /// close, whatever the jobs outside that one do, also when its starter was in no job at all.
+    /// </remarks>
     public static OwnJobObject? JobObject()
     {
         if (!OperatingSystem.IsWindows())
@@ -61,10 +69,39 @@ public static partial class OwnProcess
         }
     }
 
+    /// <summary>
+    /// Whether a start of this process's that asks to break away would be let: it is in no job, or its job allows breakaway (asked or silent).
+    /// False when that cannot be read.
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    internal static unsafe bool MayBreakAway()
+    {
+        using var self = Process.GetCurrentProcess();
+        if (!IsProcessInJob(self.Handle, 0, out var inJob))
+        {
+            return false;
+        }
+        if (!inJob)
+        {
+            return true;
+        }
+        var buffer = new byte[256];
+        fixed (byte* information = buffer)
+        {
+            return QueryInformationJobObject(0, JobObjectExtendedLimitInformation, information, ExtendedLimitInformationSize, out _)
+                && AllowsBreakaway(buffer);
+        }
+    }
+
     /// <summary>The pure decode of a JOBOBJECT_EXTENDED_LIMIT_INFORMATION buffer: is the kill-on-job-close flag set in its basic part's LimitFlags.</summary>
-    internal static bool KillsOnClose(ReadOnlySpan<byte> extendedLimitInformation)
+    internal static bool KillsOnClose(ReadOnlySpan<byte> extendedLimitInformation) => HasLimitFlag(extendedLimitInformation, KillOnJobClose);
+
+    /// <summary>The pure decode of the same buffer: is either breakaway flag set.</summary>
+    internal static bool AllowsBreakaway(ReadOnlySpan<byte> extendedLimitInformation) => HasLimitFlag(extendedLimitInformation, BreakawayOk | SilentBreakawayOk);
+
+    private static bool HasLimitFlag(ReadOnlySpan<byte> extendedLimitInformation, uint flags)
         => extendedLimitInformation.Length >= LimitFlagsOffset + sizeof(uint)
-            && (BitConverter.ToUInt32(extendedLimitInformation.Slice(LimitFlagsOffset, sizeof(uint))) & KillOnJobClose) != 0;
+            && (BitConverter.ToUInt32(extendedLimitInformation.Slice(LimitFlagsOffset, sizeof(uint))) & flags) != 0;
 
     [SupportedOSPlatform("windows")]
     private static unsafe OwnJobObject? ReadJobObject()
