@@ -176,13 +176,21 @@ public sealed class SuspendedStartTests
             notAJob.SafeWaitHandle.DangerousGetHandle(), guard: 0, out var child, out var error).ShouldBeTrue();
         using var process = new SafeProcessHandle(child.Process, ownsHandle: true);
         using var thread = new SafeFileHandle(child.Thread, ownsHandle: true);
-        error.ShouldBe(0);
-        child.InJobs.ShouldBeFalse();
-
+        // Opened before anything that can fail: nothing of its own ends it, so it would stay suspended.
         using var opened = Process.GetProcessById(child.ProcessId); // the handle above keeps the id the child's
-        _ = opened.SafeHandle;
-        WindowsStart.Resume(child, guard: null).ShouldBeNull();
-        await opened.WaitForExitAsync(token).WaitAsync(Deadline, token);
-        opened.ExitCode.ShouldBe(0, "it ran all the same");
+        try
+        {
+            _ = opened.SafeHandle;
+            error.ShouldBe(0);
+            child.InJobs.ShouldBeFalse();
+
+            WindowsStart.Resume(child, guard: null).ShouldBeNull();
+            await opened.WaitForExitAsync(token).WaitAsync(Deadline, token);
+            opened.ExitCode.ShouldBe(0, "it ran all the same");
+        }
+        finally
+        {
+            RealChild.KillQuietly(opened);
+        }
     }
 }
