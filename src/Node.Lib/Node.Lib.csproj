@@ -28,6 +28,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Node.Lib.Tests" />
+    <InternalsVisibleTo Include="Node.Lib.TestChild" />
   </ItemGroup>
 
   <ItemGroup>

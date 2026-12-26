@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using Node.Lib.Processes;
 
 // A helper for ContainedProcessIntegrationTests. Every mode ends by itself within its stated seconds; nothing spins.
@@ -21,6 +23,12 @@ using Node.Lib.Processes;
 //   end-group <name> [pid]  calls DetachedProcess.TryEndGroup(name, pid); exits 0 when it ended a group, 1 when it did not
 //   own-process      writes what OwnProcess.JobObject() and OwnProcess.Cgroup() answer: "job:none" or "job:<limits read>:<kills on close>", then
 //                     "cgroup:yes" or "cgroup:no"; exits 0
+//   stall <how> <moment> <seconds>  (Windows) starts a child in sleep mode and stops while that child is suspended, for a test to kill this process
+//                     there: at moment 1 the child was just created, at moment 2 it is about to be resumed. Writes the child's pid, flushes, sleeps
+//                     <seconds>, lets the start go on and exits. how: contained (dies with its parent), free (contained, without that),
+//                     idle (detached, with a priority) or group (detached, with a group name)
+//   no-nesting <line>  (Windows) puts itself in a job that allows no other inside, starts a contained child in echo mode and writes the child's
+//                     <line> and what became of dies-with-parent, each on its own line; exits 4 when it cannot be put in such a job
 //   loopback <bytes>  waits for one line on stdin (a blocking read), then listens on 127.0.0.1 port 0, connects to itself, sends <bytes>
 //                     and reads them back, with socket timeouts as its deadline; exits 0 (1 when the bytes did not come back)
 return args switch
@@ -36,6 +44,8 @@ return args switch
     ["spawn", var seconds] => Spawn(int.Parse(seconds)),
     ["both", var output, var error] => Both(output, error),
     ["own-process"] => OwnProcessReport(),
+    ["stall", var how, var moment, var seconds] when OperatingSystem.IsWindows() => Stall(how, int.Parse(moment), int.Parse(seconds)),
+    ["no-nesting", var line] when OperatingSystem.IsWindows() => NoNesting(line),
     ["loopback", var bytes] => Loopback(int.Parse(bytes)),
     ["launch", var seconds] => Launch(int.Parse(seconds)),
     ["orphan", var seconds] => Orphan(int.Parse(seconds)),
@@ -126,6 +136,56 @@ static int OwnProcessReport()
     var job = OwnProcess.JobObject();
     Console.Out.WriteLine(job is null ? "job:none" : $"job:{job.LimitsRead}:{job.KillsOnClose}");
     Console.Out.WriteLine(OwnProcess.Cgroup() is null ? "cgroup:no" : "cgroup:yes");
+    Console.Out.Flush();
+    return 0;
+}
+
+[SupportedOSPlatform("windows")]
+static int Stall(string how, int moment, int seconds)
+{
+    var calls = 0;
+    WindowsStart.WhileSuspended = child =>
+    {
+        if (++calls == moment)
+        {
+            Console.Out.WriteLine(child);
+            Console.Out.Flush();
+            Thread.Sleep(TimeSpan.FromSeconds(seconds));
+        }
+    };
+
+    if (how is "contained" or "free")
+    {
+        var start = new ProcessStartInfo(Environment.ProcessPath!) { CreateNoWindow = true };
+        start.ArgumentList.Add("sleep");
+        start.ArgumentList.Add(seconds.ToString());
+        using var contained = ContainedProcess.Start(start, new ProcessLimits { DiesWithParent = how == "contained" });
+        return 0;
+    }
+    var options = how == "idle" ? new DetachedOptions { Priority = DetachedPriority.Idle } : new DetachedOptions { GroupName = $"node-lib-test-{Guid.NewGuid():N}" };
+    using var detached = DetachedProcess.Start(Environment.ProcessPath!, ["sleep", seconds.ToString()], AppContext.BaseDirectory, new Dictionary<string, string?>(), options);
+    return 0;
+}
+
+[SupportedOSPlatform("windows")]
+static int NoNesting(string line)
+{
+    // A job with a restriction on the user interface takes part in no nesting. Its handle stays open: this process is in it to its end.
+    var job = WindowsContainmentOs.CreateJobObject(0, null);
+    var restrictions = Native.LimitHandles;
+    if (!Native.SetInformationJobObject(job, Native.BasicUiRestrictions, ref restrictions, sizeof(uint)) || !WindowsContainmentOs.AssignProcessToJobObject(job, Process.GetCurrentProcess().Handle))
+    {
+        return 4;
+    }
+
+    var start = new ProcessStartInfo(Environment.ProcessPath!) { CreateNoWindow = true, RedirectStandardOutput = true };
+    start.ArgumentList.Add("echo");
+    start.ArgumentList.Add(line);
+    using var child = ContainedProcess.Start(start, new ProcessLimits());
+    using var output = new StreamReader(child.StandardOutput!);
+    Console.Out.WriteLine(output.ReadToEnd().Trim());
+    var outcome = child.Report.Of(ContainedLimit.DiesWithParent)!;
+    Console.Out.WriteLine($"{outcome.Status}: {outcome.Reason}");
     Console.Out.Flush();
     return 0;
 }
@@ -238,6 +298,15 @@ static int Cat()
 
 static int Usage()
 {
-    Console.Error.WriteLine("usage: sleep <seconds> | alloc <MB> | parent <seconds> | hold <seconds> | cwd | env <NAME> | echo <args...> | cat | spawn <seconds> | both <out> <err> | loopback <bytes> | launch <seconds> | orphan <seconds> | read-group <name> [pid] | end-group <name> [pid]");
+    Console.Error.WriteLine("usage: sleep <seconds> | alloc <MB> | parent <seconds> | hold <seconds> | cwd | env <NAME> | echo <args...> | cat | spawn <seconds> | both <out> <err> | loopback <bytes> | launch <seconds> | orphan <seconds> | read-group <name> [pid] | end-group <name> [pid] | stall <how> <moment> <seconds> | no-nesting <line>");
     return 2;
+}
+
+internal static class Native
+{
+    internal const int BasicUiRestrictions = 4; // JobObjectBasicUIRestrictions
+    internal const uint LimitHandles = 1;       // JOB_OBJECT_UILIMIT_HANDLES
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    internal static extern bool SetInformationJobObject(nint job, int informationClass, ref uint information, int size);
 }
