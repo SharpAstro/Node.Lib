@@ -73,7 +73,8 @@ public sealed class ContainedProcess : IDisposable
 
     /// <summary>
     /// Starts <paramref name="start"/> under <paramref name="limits"/>. The limits are in force before the child runs
-    /// where the OS allows it (a Windows job assigns a suspended child), and cover its own children where the group does.
+    /// where the OS allows it (on Windows it is created suspended, and a starter that ends in that moment takes it along), and cover its own
+    /// children where the group does.
     /// Arguments go in <see cref="ProcessStartInfo.ArgumentList"/>, so a wrapper can go in front of them.
     /// </summary>
     public static ContainedProcess Start(ProcessStartInfo start, ProcessLimits limits) => Start(start, limits, ContainmentHost.Current());
