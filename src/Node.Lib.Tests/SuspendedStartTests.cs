@@ -18,11 +18,14 @@ public sealed class SuspendedStartTests
     private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(20);
     private const string Seconds = "40";
 
-    /// <summary>Every kind of start that suspends its child (see the test child's stall mode), just created and about to be resumed.</summary>
+    /// <summary>
+    /// Every kind of start that suspends its child (see the test child's stall mode; joined is a group that another tree is in already), each with
+    /// its child just created (1) and about to be resumed (2).
+    /// </summary>
     public static TheoryData<string, int> Moments()
     {
         var moments = new TheoryData<string, int>();
-        foreach (var how in (string[])["contained", "free", "idle", "group"])
+        foreach (var how in (string[])["contained", "free", "low", "group", "joined"])
         {
             moments.Add(how, 1);
             moments.Add(how, 2);
@@ -36,7 +39,11 @@ public sealed class SuspendedStartTests
     {
         RealChild.NeedWindows();
         var token = TestContext.Current.CancellationToken;
-        var start = RealChild.Child("stall", how, moment.ToString(), Seconds);
+        var group = $"node-lib-test-{Guid.NewGuid():N}";
+        using var member = how == "joined"
+            ? DetachedProcess.Start(RealChild.TestChild, ["sleep", Seconds], AppContext.BaseDirectory, new Dictionary<string, string?>(), new DetachedOptions { GroupName = group })
+            : null;
+        var start = RealChild.Child("stall", how is "group" or "joined" ? $"group:{group}" : how, moment.ToString(), Seconds);
         start.RedirectStandardOutput = true;
         using var starter = Process.Start(start).ShouldNotBeNull();
         Process? child = null;
@@ -51,6 +58,7 @@ public sealed class SuspendedStartTests
             starter.Kill(); // the starter alone, as a program ends a status line that is late
 
             await child.WaitForExitAsync(token).WaitAsync(Deadline, token);
+            member?.Process.ShouldNotBeNull().HasExited.ShouldBeFalse("the tree that was in the group before runs on");
         }
         finally
         {
@@ -59,6 +67,10 @@ public sealed class SuspendedStartTests
             {
                 RealChild.KillQuietly(child);
                 child.Dispose();
+            }
+            if (member?.Process is { } other)
+            {
+                RealChild.KillQuietly(other);
             }
         }
     }

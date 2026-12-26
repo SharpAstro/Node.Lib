@@ -25,7 +25,7 @@ using Node.Lib.Processes;
 //   stall <how> <moment> <seconds>  (Windows) starts a child in sleep mode and stops while that child is suspended, for a test to kill this process
 //                     there: at moment 1 the child was just created, at moment 2 it is about to be resumed. Writes the child's pid, flushes, sleeps
 //                     <seconds>, lets the start go on and exits. how: contained (dies with its parent), free (contained, without that),
-//                     idle (detached, with a priority) or group (detached, with a group name)
+//                     low (detached, with a priority) or group:<name> (detached, in the group of that name)
 //   loopback <bytes>  waits for one line on stdin (a blocking read), then listens on 127.0.0.1 port 0, connects to itself, sends <bytes>
 //                     and reads them back, with socket timeouts as its deadline; exits 0 (1 when the bytes did not come back)
 return args switch
@@ -158,7 +158,7 @@ static int Stall(string how, int moment, int seconds)
         using var contained = ContainedProcess.Start(start, new ProcessLimits { DiesWithParent = how == "contained" });
         return 0;
     }
-    var options = how == "idle" ? new DetachedOptions { Priority = DetachedPriority.Idle } : new DetachedOptions { GroupName = $"node-lib-test-{Guid.NewGuid():N}" };
+    var options = how == "low" ? new DetachedOptions { Priority = DetachedPriority.BelowNormal } : new DetachedOptions { GroupName = how["group:".Length..] };
     using var detached = DetachedProcess.Start(Environment.ProcessPath!, ["sleep", seconds.ToString()], AppContext.BaseDirectory, new Dictionary<string, string?>(), options);
     return 0;
 }
