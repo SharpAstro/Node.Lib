@@ -12,7 +12,7 @@ namespace Node.Lib.Processes;
 
 public sealed partial class DetachedProcess
 {
-    // The Windows half: CreateProcessW, since Process.Start exposes no creation flags.
+    // The Windows half: CreateProcessW (WindowsStart), since Process.Start exposes no creation flags.
     private SafeProcessHandle? _handle;
     private Process? _windowsProcess;
 
@@ -26,8 +26,6 @@ public sealed partial class DetachedProcess
     private const uint CreateAlways = 2;
     private const uint OpenExisting = 3;
     private const uint FileAttributeNormal = 0x80;
-    private const int StartfUseStdHandles = 0x00000100;
-    private const nint ProcThreadAttributeHandleList = 0x00020002;
 
     private Process? ProcessOnWindows => _windowsProcess;
 
@@ -43,8 +41,9 @@ public sealed partial class DetachedProcess
     /// not reach it. Inherits no handle, except the output file's when one is asked. A job that forbids breaking away
     /// refuses the first attempt, and the process is then started plainly, to end with that job
     /// (<see cref="OutlivesClient"/> false), rather than not at all.
-    /// With a priority or a group asked, the child is created suspended, put in a job (named for the group), has the
-    /// job's priority-class limit set and read back, and is resumed only then; any failure before the resume ends it.
+    /// With a priority or a group asked, the child is created suspended in a job (named for the group), has the job's
+    /// priority-class limit set and read back, and is resumed only then; any failure before the resume ends it, and so does the
+    /// end of this process.
     /// </summary>
     [SupportedOSPlatform("windows")]
     private static DetachedProcess StartOnWindows(string path, IReadOnlyList<string> arguments, string workingDirectory, IReadOnlyDictionary<string, string?> environment, DetachedOptions options)
@@ -61,10 +60,20 @@ public sealed partial class DetachedProcess
 
         try
         {
+            // The guard ends a suspended child with this process, however this process ends. It is the inner of the two jobs: a group's job may
+            // hold another tree already, and one that holds processes goes under no new job.
+            var needsJob = DetachedPlanning.NeedsJob(options);
+            string? jobError = null;
+            using var job = needsJob ? WindowsJob.Create(out jobError, options.GroupName) : null;
+            using var guard = needsJob ? WindowsJob.CreateStartGuard() : null;
+            nint[] jobs = [.. new[] { job, guard }.OfType<WindowsJob>().Select(j => j.Handle)];
+            StandardHandles? standard = file != 0 ? new StandardHandles(nul, file, file) : null;
+            nint[] inheritable = file != 0 ? [nul, file] : [];
+
             var breakawayRefused = false;
-            if (!TryCreate(commandLine, block, workingDirectory, DetachedPlanning.Flags(options, breakaway: true), nul, file, out var info, out var error))
+            if (!WindowsStart.TryCreate(commandLine, block, workingDirectory, DetachedPlanning.Flags(options, breakaway: true), standard, inheritable, jobs, out var child, out var error))
             {
-                if (error == ErrorAccessDenied && TryCreate(commandLine, block, workingDirectory, DetachedPlanning.Flags(options, breakaway: false), nul, file, out info, out error))
+                if (error == ErrorAccessDenied && WindowsStart.TryCreate(commandLine, block, workingDirectory, DetachedPlanning.Flags(options, breakaway: false), standard, inheritable, jobs, out child, out error))
                 {
                     breakawayRefused = true;
                 }
@@ -80,9 +89,9 @@ public sealed partial class DetachedProcess
                 OutputOpened = file != 0,
                 OutputError = outputError,
             };
-            return DetachedPlanning.NeedsJob(options)
-                ? Hold(info, options, facts, breakawayRefused)
-                : Wrap(info, !breakawayRefused, OpenProcess(info, ends: false), DetachedPlanning.Report(options, facts));
+            return needsJob
+                ? Hold(child, options, facts with { JobMade = job is not null, JobError = jobError }, breakawayRefused, job, guard)
+                : Wrap(child, !breakawayRefused, OpenProcess(child, ends: false), DetachedPlanning.Report(options, facts));
         }
         finally
         {
@@ -100,46 +109,44 @@ public sealed partial class DetachedProcess
 
     /// <summary>The suspended child's job, class and group, then its resume. A step that fails is in the facts; one that cannot go on ends the child.</summary>
     [SupportedOSPlatform("windows")]
-    private static DetachedProcess Hold(ProcessInformation info, DetachedOptions options, DetachedFacts facts, bool breakawayRefused)
+    private static DetachedProcess Hold(CreatedProcess child, DetachedOptions options, DetachedFacts facts, bool breakawayRefused, WindowsJob? job, WindowsJob? guard)
     {
         // On every failure path before the child runs, it is ended and its handles closed: a suspended child nobody owns must not stay.
         void EndChild()
         {
-            TerminateProcess(info.Process, 1);
-            CloseHandle(info.Thread);
-            CloseHandle(info.Process);
+            TerminateProcess(child.Process, 1);
+            CloseHandle(child.Thread);
+            CloseHandle(child.Process);
         }
 
         Process? opened = null;
-        WindowsJob? job = null;
         try
         {
             // While the child is suspended and this handle is held, so the id cannot be reused.
-            opened = OpenProcess(info, ends: true);
+            opened = OpenProcess(child, ends: true);
 
-            var before = GetPriorityClass(info.Process) is var c and not 0 ? c : (uint?)null;
+            var before = GetPriorityClass(child.Process) is var c and not 0 ? c : (uint?)null;
             var apply = DetachedPlanning.ClassToApply(options, before);
             static string Why(string call) => $"{call} failed: {new Win32Exception(Marshal.GetLastPInvokeError()).Message}";
 
             bool limitSet = false, assigned = false, duplicated = false;
             string? limitError = null, assignError = null, duplicateError = null;
-            job = WindowsJob.Create(out var jobError, options.GroupName);
             if (job is not null)
             {
-                // The limit first, so the child is bound before it joins.
+                // The child is suspended, so the limit binds it before it runs.
                 if (apply is { } cls)
                 {
                     limitSet = job.SetLimits(killOnClose: false, memoryBytes: null, priorityClass: cls, out limitError);
                 }
-                assigned = AssignProcessToJobObject(job.Handle, info.Process);
+                assigned = child.InJobs || job.Assign(child.Process, out assignError);
                 if (!assigned)
                 {
-                    assignError = Why("AssignProcessToJobObject") + " (a job this process already belongs to may forbid a nested one)";
+                    assignError += " (a job this process already belongs to may forbid a nested one)";
                 }
                 else if (options.GroupName is not null)
                 {
                     // The name lives as long as a handle to the job does: one in the child lasts as long as the tree.
-                    duplicated = DuplicateHandle(GetCurrentProcess(), job.Handle, info.Process, out _, 0, false, DuplicateSameAccess);
+                    duplicated = DuplicateHandle(GetCurrentProcess(), job.Handle, child.Process, out _, 0, false, DuplicateSameAccess);
                     if (!duplicated)
                     {
                         duplicateError = Why("DuplicateHandle");
@@ -151,15 +158,13 @@ public sealed partial class DetachedProcess
             if (apply is { } direct)
             {
                 // Beside the job's limit, as ContainedProcess does; a refusal shows in the read-back.
-                SetPriorityClass(info.Process, direct);
-                readBack = GetPriorityClass(info.Process) is var r and not 0 ? r : (uint?)null;
+                SetPriorityClass(child.Process, direct);
+                readBack = GetPriorityClass(child.Process) is var r and not 0 ? r : (uint?)null;
             }
 
             facts = facts with
             {
                 ClassBefore = before,
-                JobMade = job is not null,
-                JobError = jobError,
                 Assigned = assigned,
                 AssignError = assignError,
                 LimitSet = limitSet,
@@ -172,32 +177,28 @@ public sealed partial class DetachedProcess
         catch
         {
             EndChild();
-            job?.Dispose();
             opened?.Dispose();
             throw;
         }
 
-        if (ResumeThread(info.Thread) == uint.MaxValue)
+        if (WindowsStart.Resume(child, guard) is { } resumeError)
         {
-            var resumeError = new Win32Exception(Marshal.GetLastPInvokeError()).Message;
             EndChild();
-            job?.Dispose();
             opened?.Dispose();
-            throw new InvalidOperationException($"The detached child could not be resumed and was ended: ResumeThread failed: {resumeError}");
+            throw new InvalidOperationException($"The detached child could not be resumed and was ended: {resumeError}");
         }
 
-        // This handle is the parent's; the tree's own (the child's copy, or the processes' membership) outlives it.
-        job?.Dispose();
-        return Wrap(info, !breakawayRefused, opened, DetachedPlanning.Report(options, facts));
+        // The caller closes this process's handles to both jobs; the tree's own (the child's copy, or the processes' membership) outlives them.
+        return Wrap(child, !breakawayRefused, opened, DetachedPlanning.Report(options, facts));
     }
 
     /// <summary>The child opened by id, with its handle taken so ExitCode and StartTime read later; null (plain start) or a throw (<paramref name="ends"/>) when it cannot be.</summary>
     [SupportedOSPlatform("windows")]
-    private static Process? OpenProcess(ProcessInformation info, bool ends)
+    private static Process? OpenProcess(CreatedProcess child, bool ends)
     {
         try
         {
-            var process = Process.GetProcessById(info.ProcessId);
+            var process = Process.GetProcessById(child.ProcessId);
             _ = process.SafeHandle;
             return process;
         }
@@ -230,88 +231,10 @@ public sealed partial class DetachedProcess
     }
 
     [SupportedOSPlatform("windows")]
-    private static DetachedProcess Wrap(ProcessInformation info, bool outlivesClient, Process? opened, DetachedReport report)
+    private static DetachedProcess Wrap(CreatedProcess child, bool outlivesClient, Process? opened, DetachedReport report)
     {
-        CloseHandle(info.Thread);
-        return new DetachedProcess(info.ProcessId, outlivesClient, process: null, report) { _handle = new SafeProcessHandle(info.Process, ownsHandle: true), _windowsProcess = opened };
-    }
-
-    /// <summary>
-    /// Creates the child. With an output file (<paramref name="file"/> not 0) it gets that handle for stdout and stderr and
-    /// <paramref name="nul"/> for stdin, and only those two are inherited (a handle list), made inheritable inside the BCL's
-    /// process-creation lock for the call alone.
-    /// </summary>
-    [SupportedOSPlatform("windows")]
-    private static unsafe bool TryCreate(string commandLine, string environmentBlock, string workingDirectory, uint flags, nint nul, nint file, out ProcessInformation info, out int error)
-    {
-        var startup = new StartupInfoEx { Info = { Size = (flags & DetachedPlanning.ExtendedStartupInfoPresent) != 0 ? sizeof(StartupInfoEx) : sizeof(StartupInfo) } };
-        // CreateProcessW may write to the command line, so it gets a copy of its own.
-        var line = (commandLine + '\0').ToCharArray();
-        nint attributes = 0;
-        var inherit = file != 0;
-        var list = stackalloc nint[2];
-        try
-        {
-            if (inherit)
-            {
-                list[0] = nul;
-                list[1] = file;
-                nuint size = 0;
-                InitializeProcThreadAttributeList(0, 1, 0, ref size);
-                attributes = (nint)NativeMemory.Alloc(size);
-                if (!InitializeProcThreadAttributeList(attributes, 1, 0, ref size)
-                    || !UpdateProcThreadAttribute(attributes, 0, ProcThreadAttributeHandleList, (nint)list, (nuint)(2 * sizeof(nint)), 0, 0))
-                {
-                    info = default;
-                    error = Marshal.GetLastPInvokeError();
-                    return false;
-                }
-                startup.AttributeList = attributes;
-                startup.Info.Flags = StartfUseStdHandles;
-                startup.Info.StdInput = nul;
-                startup.Info.StdOutput = file;
-                startup.Info.StdError = file;
-                flags |= DetachedPlanning.ExtendedStartupInfoPresent;
-            }
-
-            fixed (char* linePointer = line)
-            fixed (char* environmentPointer = environmentBlock)
-            {
-                var lineAddress = (nint)linePointer;
-                var environmentAddress = (nint)environmentPointer;
-                var created = false;
-                var lastError = 0;
-                ProcessInformation made;
-                try
-                {
-                    // The two ends are inheritable for the CreateProcess call alone, under the BCL's lock.
-                    made = WindowsContainmentOs.WithInheritableEnds(WindowsContainmentOs.CreateProcessLock(), inherit ? [nul, file] : [], () =>
-                    {
-                        created = CreateProcess(null, (char*)lineAddress, 0, 0, inherit, flags, (char*)environmentAddress, workingDirectory, ref startup, out var result);
-                        lastError = created ? 0 : Marshal.GetLastPInvokeError();
-                        return result;
-                    });
-                }
-                catch (Win32Exception ex)
-                {
-                    info = default;
-                    error = ex.NativeErrorCode;
-                    return false;
-                }
-
-                info = made;
-                error = lastError;
-                return created;
-            }
-        }
-        finally
-        {
-            if (attributes != 0)
-            {
-                DeleteProcThreadAttributeList(attributes);
-                NativeMemory.Free((void*)attributes);
-            }
-        }
+        CloseHandle(child.Thread);
+        return new DetachedProcess(child.ProcessId, outlivesClient, process: null, report) { _handle = new SafeProcessHandle(child.Process, ownsHandle: true), _windowsProcess = opened };
     }
 
     private bool TryGetExitCodeOnWindows([NotNullWhen(true)] out int? exitCode)
@@ -420,59 +343,6 @@ public sealed partial class DetachedProcess
         return block.Append('\0').ToString();
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct StartupInfo
-    {
-        public int Size;
-        public nint Reserved;
-        public nint Desktop;
-        public nint Title;
-        public int X;
-        public int Y;
-        public int XSize;
-        public int YSize;
-        public int XCountChars;
-        public int YCountChars;
-        public int FillAttribute;
-        public int Flags;
-        public short ShowWindow;
-        public short Reserved2Size;
-        public nint Reserved2;
-        public nint StdInput;
-        public nint StdOutput;
-        public nint StdError;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct StartupInfoEx
-    {
-        public StartupInfo Info;
-        public nint AttributeList;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ProcessInformation
-    {
-        public nint Process;
-        public nint Thread;
-        public int ProcessId;
-        public int ThreadId;
-    }
-
-    [LibraryImport("kernel32.dll", EntryPoint = "CreateProcessW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static unsafe partial bool CreateProcess(
-        string? applicationName,
-        char* commandLine,
-        nint processAttributes,
-        nint threadAttributes,
-        [MarshalAs(UnmanagedType.Bool)] bool inheritHandles,
-        uint creationFlags,
-        char* environment,
-        string? currentDirectory,
-        ref StartupInfoEx startupInfo,
-        out ProcessInformation processInformation);
-
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool GetExitCodeProcess(SafeProcessHandle process, out uint exitCode);
@@ -484,13 +354,6 @@ public sealed partial class DetachedProcess
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool TerminateProcess(nint process, uint exitCode);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool AssignProcessToJobObject(nint job, nint process);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    private static partial uint ResumeThread(nint thread);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     private static partial uint GetPriorityClass(nint process);
@@ -509,15 +372,4 @@ public sealed partial class DetachedProcess
 
     [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     private static partial nint CreateFile(string name, uint access, uint share, nint attributes, uint disposition, uint flags, nint template);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool InitializeProcThreadAttributeList(nint list, int count, int flags, ref nuint size);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool UpdateProcThreadAttribute(nint list, uint flags, nint attribute, nint value, nuint size, nint previous, nint returnSize);
-
-    [LibraryImport("kernel32.dll")]
-    private static partial void DeleteProcThreadAttributeList(nint list);
 }

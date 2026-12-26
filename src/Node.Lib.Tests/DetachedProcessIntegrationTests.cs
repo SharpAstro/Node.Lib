@@ -190,6 +190,36 @@ public sealed class DetachedProcessIntegrationTests
         }
     }
 
+    [Fact]
+    [SupportedOSPlatform("windows")]
+    public async Task ASecondStartUnderANameInUseJoinsTheGroup()
+    {
+        RealChild.NeedWindows();
+        var group = $"node-lib-test-{Guid.NewGuid():N}";
+        using var first = Start(new DetachedOptions { GroupName = group }, "sleep", Seconds);
+        using var second = Start(new DetachedOptions { GroupName = group }, "sleep", Seconds);
+        var one = first.Process.ShouldNotBeNull();
+        var other = second.Process.ShouldNotBeNull();
+        try
+        {
+            NeedApplied(first, DetachedHold.Group);
+            second.Report.Of(DetachedHold.Group).ShouldNotBeNull().Status.ShouldBe(LimitStatus.Applied, second.Report.ToString());
+
+            var members = DetachedProcess.ReadGroup(group).ProcessIds;
+            members.ShouldContain(first.Id);
+            members.ShouldContain(second.Id);
+
+            DetachedProcess.TryEndGroup(group).ShouldBeTrue();
+            await WaitForExit(one);
+            await WaitForExit(other);
+        }
+        finally
+        {
+            RealChild.KillQuietly(one);
+            RealChild.KillQuietly(other);
+        }
+    }
+
     /// <summary>Runs the test child and returns its exit code and the lines it wrote, under a deadline.</summary>
     private static async Task<(int ExitCode, int[] Ids)> RunReadGroup(string group, int? processId = null)
     {

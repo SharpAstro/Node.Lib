@@ -10,8 +10,9 @@ using Microsoft.Win32.SafeHandles;
 namespace Node.Lib.Processes;
 
 // The Windows half of ContainedProcess: a job object holds the limits, and the child is created suspended, put in the
-// job, given its priorities and only then resumed, so it never runs outside its limits. Every step that fails is said
-// in the report (the Win32 error), never skipped silently.
+// job, given its priorities and only then resumed, so it never runs outside its limits (WindowsStart has the creation and
+// the resume, and what ends the child when this process does not live to resume it). Every step that fails is said in the
+// report (the Win32 error), never skipped silently.
 
 /// <summary>The Windows OS layer behind <see cref="IContainmentOs"/>.</summary>
 [SupportedOSPlatform("windows")]
@@ -19,10 +20,7 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
 {
     private const uint CreateSuspendedFlag = 0x00000004;
     private const uint CreateUnicodeEnvironment = 0x00000400;
-    private const uint ExtendedStartupInfoPresent = 0x00080000;
     private const uint CreateNoWindowFlag = 0x08000000;
-    private const int StartfUseStdHandles = 0x00000100;
-    private const nint ProcThreadAttributeHandleList = 0x00020002;
     private const int StdInputHandle = -10;
     private const int StdOutputHandle = -11;
     private const int StdErrorHandle = -12;
@@ -75,22 +73,31 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
         var block = DetachedProcess.EnvironmentBlock(EnvironmentChanges(start));
 
         using var pipes = new StdioPipes(start);
-        var info = CreateSuspended(commandLine, block, string.IsNullOrEmpty(start.WorkingDirectory) ? null : start.WorkingDirectory, start.CreateNoWindow, pipes);
+        // Whatever the plan asks: until it is resumed the child ends with this process, however this process ends.
+        using var guard = WindowsJob.CreateStartGuard();
+        var inheritable = pipes.ChildHandles();
+        if (!WindowsStart.TryCreate(commandLine, block, string.IsNullOrEmpty(start.WorkingDirectory) ? null : start.WorkingDirectory,
+                CreateSuspendedFlag | CreateUnicodeEnvironment | (start.CreateNoWindow ? CreateNoWindowFlag : 0),
+                inheritable.Length > 0 ? new StandardHandles(pipes.ChildInput, pipes.ChildOutput, pipes.ChildError) : null, inheritable,
+                guard is null ? [] : [guard.Handle], out var child, out var createError))
+        {
+            throw new Win32Exception(createError, $"Could not start {commandLine}");
+        }
         pipes.CloseChildEnds();
 
         // On every failure path before the child runs, it is ended and the handles closed: a suspended child nobody owns must not stay.
         void EndChild()
         {
-            TerminateProcess(info.Process, 1);
-            CloseHandle(info.Thread);
-            CloseHandle(info.Process);
+            TerminateProcess(child.Process, 1);
+            CloseHandle(child.Thread);
+            CloseHandle(child.Process);
         }
 
         // Opened by id while the child is still suspended, and while this handle is held, so the id cannot be reused.
         Process process;
         try
         {
-            process = Process.GetProcessById(info.ProcessId);
+            process = Process.GetProcessById(child.ProcessId);
             // Taking the handle now lets Process read the exit code later; without it ExitCode refuses on a process found by id.
             _ = process.SafeHandle;
         }
@@ -103,7 +110,7 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
         WindowsJob? job;
         try
         {
-            job = Apply(info.Process, plan, failures);
+            job = Apply(child.Process, plan, failures);
         }
         catch
         {
@@ -112,18 +119,17 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
             throw;
         }
 
-        if (ResumeThread(info.Thread) == uint.MaxValue)
+        if (WindowsStart.Resume(child, guard) is { } resumeError)
         {
-            var resumeError = new Win32Exception(Marshal.GetLastPInvokeError()).Message;
             EndChild();
             job?.Dispose();
             process.Dispose();
-            throw new InvalidOperationException($"The contained child could not be resumed and was ended: ResumeThread failed: {resumeError}");
+            throw new InvalidOperationException($"The contained child could not be resumed and was ended: {resumeError}");
         }
-        // The one exit task of this launch, from its own duplicate of the handle (info.Process is closed next).
-        var exit = ExitTask(info.Process);
-        CloseHandle(info.Thread);
-        CloseHandle(info.Process);
+        // The one exit task of this launch, from its own duplicate of the handle (child.Process is closed next).
+        var exit = ExitTask(child.Process);
+        CloseHandle(child.Thread);
+        CloseHandle(child.Process);
 
         return new ContainmentLaunch
         {
@@ -461,70 +467,9 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
         }
     }
 
-    private static unsafe ProcessInformation CreateSuspended(string commandLine, string environmentBlock, string? workingDirectory, bool noWindow, StdioPipes pipes)
-    {
-        var startup = new StartupInfoEx { StartupInfo = { Size = sizeof(StartupInfoEx) } };
-        var flags = CreateSuspendedFlag | CreateUnicodeEnvironment | (noWindow ? CreateNoWindowFlag : 0);
-        var inherit = false;
-        nint attributes = 0;
-        var inheritable = pipes.ChildHandles();
-        var list = stackalloc nint[3];
-
-        try
-        {
-            if (inheritable.Length > 0)
-            {
-                for (var i = 0; i < inheritable.Length; i++)
-                {
-                    list[i] = inheritable[i];
-                }
-                nuint size = 0;
-                InitializeProcThreadAttributeList(0, 1, 0, ref size);
-                attributes = (nint)NativeMemory.Alloc(size);
-                if (!InitializeProcThreadAttributeList(attributes, 1, 0, ref size)
-                    || !UpdateProcThreadAttribute(attributes, 0, ProcThreadAttributeHandleList, (nint)list, (nuint)(inheritable.Length * sizeof(nint)), 0, 0))
-                {
-                    throw new Win32Exception(Marshal.GetLastPInvokeError(), "Could not prepare the child's inherited handles");
-                }
-                startup.AttributeList = attributes;
-                startup.StartupInfo.Flags = StartfUseStdHandles;
-                startup.StartupInfo.StdInput = pipes.ChildInput;
-                startup.StartupInfo.StdOutput = pipes.ChildOutput;
-                startup.StartupInfo.StdError = pipes.ChildError;
-                flags |= ExtendedStartupInfoPresent;
-                inherit = true;
-            }
-
-            var line = (commandLine + '\0').ToCharArray();
-            fixed (char* linePointer = line)
-            fixed (char* environmentPointer = environmentBlock)
-            {
-                var lineAddress = (nint)linePointer;
-                var environmentAddress = (nint)environmentPointer;
-                // Last step before CreateProcess: the ends are inheritable for the CreateProcess call alone, under the BCL's lock.
-                return WithInheritableEnds(CreateProcessLock(), inheritable, () =>
-                {
-                    if (!CreateProcess(null, (char*)lineAddress, 0, 0, inherit, flags, (char*)environmentAddress, workingDirectory, ref startup, out var info))
-                    {
-                        throw new Win32Exception(Marshal.GetLastPInvokeError(), $"Could not start {commandLine}");
-                    }
-                    return info;
-                });
-            }
-        }
-        finally
-        {
-            if (attributes != 0)
-            {
-                DeleteProcThreadAttributeList(attributes);
-                NativeMemory.Free((void*)attributes);
-            }
-        }
-    }
-
     /// <summary>
     /// The anonymous pipes of the redirected streams, and stand-ins for the others. Every end is created
-    /// non-inheritable; only the child's ends go in the handle list, and <see cref="CreateSuspended"/> makes just those
+    /// non-inheritable; only the child's ends go in the handle list, and <see cref="WindowsStart.TryCreate"/> makes just those
     /// inheritable right before CreateProcess, under the BCL's process-creation lock, and non-inheritable again right after.
     /// That closes the window against a concurrent Process.Start; native code that calls CreateProcess with inheritance outside
     /// the BCL can still inherit during the call, and so can anything when the lock field is missing on a later runtime.
@@ -707,51 +652,6 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
         public int InheritHandle;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct StartupInfoNative
-    {
-        public int Size;
-        public nint Reserved;
-        public nint Desktop;
-        public nint Title;
-        public int X;
-        public int Y;
-        public int XSize;
-        public int YSize;
-        public int XCountChars;
-        public int YCountChars;
-        public int FillAttribute;
-        public int Flags;
-        public short ShowWindow;
-        public short Reserved2Size;
-        public nint Reserved2;
-        public nint StdInput;
-        public nint StdOutput;
-        public nint StdError;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct StartupInfoEx
-    {
-        public StartupInfoNative StartupInfo;
-        public nint AttributeList;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ProcessInformation
-    {
-        public nint Process;
-        public nint Thread;
-        public int ProcessId;
-        public int ThreadId;
-    }
-
-    [LibraryImport("kernel32.dll", EntryPoint = "CreateProcessW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static unsafe partial bool CreateProcess(string? applicationName, char* commandLine, nint processAttributes, nint threadAttributes,
-        [MarshalAs(UnmanagedType.Bool)] bool inheritHandles, uint creationFlags, char* environment, string? currentDirectory,
-        ref StartupInfoEx startupInfo, out ProcessInformation processInformation);
-
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool CancelIoEx(nint file, nint overlapped);
@@ -766,9 +666,6 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static partial bool AssignProcessToJobObject(nint job, nint process);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    internal static partial uint ResumeThread(nint thread);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -822,17 +719,6 @@ internal sealed partial class WindowsContainmentOs : IContainmentOs
 
     [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     private static partial nint CreateFile(string name, uint access, uint share, ref SecurityAttributes attributes, uint disposition, uint flags, nint template);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool InitializeProcThreadAttributeList(nint list, int count, int flags, ref nuint size);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool UpdateProcThreadAttribute(nint list, uint flags, nint attribute, nint value, nuint size, nint previous, nint returnSize);
-
-    [LibraryImport("kernel32.dll")]
-    private static partial void DeleteProcThreadAttributeList(nint list);
 }
 
 /// <summary>The job object a contained child lives in. Disposing closes the handle, which kills the tree while kill-on-close stands.</summary>
@@ -843,6 +729,8 @@ internal sealed partial class WindowsJob : IDisposable
     private const uint LimitJobMemory = 0x00000200;
     private const uint LimitPriorityClass = 0x00000020;
     private const uint LimitKillOnJobClose = 0x00002000;
+    private const uint LimitBreakawayOk = 0x00000800;
+    private const uint LimitSilentBreakawayOk = 0x00001000;
     private const int ExtendedLimitInformation = 9;
     private const int CpuRateControlInformation = 15;
     private const int BasicAndIoAccountingInformation = 8;
@@ -873,6 +761,27 @@ internal sealed partial class WindowsJob : IDisposable
         }
         error = null;
         return new WindowsJob(handle);
+    }
+
+    /// <summary>
+    /// A job for a child to be born in while it is created suspended: it ends the child when this process ends, or closes it, before
+    /// <see cref="WindowsStart.Resume"/> has let go. After that it limits nothing, and what the child starts is in the jobs it would
+    /// be in without this one (both breakaway flags). Null when it cannot be made: the child is then started without one.
+    /// </summary>
+    public static WindowsJob? CreateStartGuard()
+    {
+        if (Create(out _) is not { } job)
+        {
+            return null;
+        }
+        var limits = new ExtendedLimits();
+        limits.Basic.LimitFlags = LimitKillOnJobClose | LimitBreakawayOk | LimitSilentBreakawayOk;
+        if (!job.Set(limits, out _))
+        {
+            job.Dispose();
+            return null;
+        }
+        return job;
     }
 
     public bool SetLimits(bool killOnClose, long? memoryBytes, uint? priorityClass, out string error)
